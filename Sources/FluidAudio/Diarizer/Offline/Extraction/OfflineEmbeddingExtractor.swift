@@ -1,5 +1,5 @@
 import Accelerate
-import CoreML
+@preconcurrency import CoreML
 import Foundation
 import OSLog
 import os
@@ -60,8 +60,87 @@ private struct OfflineChunkBatchInfo: Sendable {
     }
 }
 
+private struct UncheckedSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
 @available(macOS 14.0, iOS 17.0, *)
-struct OfflineEmbeddingExtractor {
+private struct PreparedFbankBatch: @unchecked Sendable {
+    let infos: [OfflineChunkBatchInfo]
+    var fbankOutputs: [MLMultiArray?]
+    let fbankDuration: Duration
+    let batchPhase: Int
+}
+
+@available(macOS 14.0, iOS 17.0, *)
+private struct FbankProducerResult: Sendable {
+    let fbankDuration: Duration
+    let fbankWindowCount: Int
+    let fbankBatchCallCount: Int
+}
+
+@available(macOS 14.0, iOS 17.0, *)
+private struct EmbeddingConsumerState {
+    var embeddings: [TimedEmbedding]
+    var pendingEmbeddings: [[Float]]
+    var pendingMetadata: [OfflineEmbeddingPending]
+    var embeddingCache: [Int: CachedSpeakerEmbedding]
+    var carryOut: EmbeddingSkipCarry?
+    var rowMajorScratch: [Float]
+    var transposedScratch: [Float]
+    var processedMasks: Int = 0
+    var fallbackMaskCount: Int = 0
+    var emptyMaskCount: Int = 0
+    var accumulatedMaskFrames: Double = 0
+    var maskPreparationDuration: Duration = .zero
+    var resampleDuration: Duration = .zero
+    var embeddingDuration: Duration = .zero
+    var pldaDuration: Duration = .zero
+    var evaluatedMaskCount: Int = 0
+    var pldaOutputCount: Int = 0
+    var pldaBatchCallCount: Int = 0
+    var skippedEmbeddingCount: Int = 0
+
+    init(estimatedEmbeddingCapacity: Int, maxPLDABatch: Int) {
+        self.embeddings = []
+        self.embeddings.reserveCapacity(estimatedEmbeddingCapacity)
+        self.pendingEmbeddings = []
+        self.pendingEmbeddings.reserveCapacity(maxPLDABatch)
+        self.pendingMetadata = []
+        self.pendingMetadata.reserveCapacity(maxPLDABatch)
+        self.embeddingCache = [:]
+        self.carryOut = nil
+        self.rowMajorScratch = []
+        self.transposedScratch = []
+    }
+}
+
+@available(macOS 14.0, iOS 17.0, *)
+private struct EmbeddingConsumerResult: Sendable {
+    let embeddings: [TimedEmbedding]
+    let carryOut: EmbeddingSkipCarry?
+    let processedMasks: Int
+    let fallbackMaskCount: Int
+    let emptyMaskCount: Int
+    let accumulatedMaskFrames: Double
+    let maskPreparationDuration: Duration
+    let resampleDuration: Duration
+    let embeddingDuration: Duration
+    let pldaDuration: Duration
+    let evaluatedMaskCount: Int
+    let pldaOutputCount: Int
+    let pldaBatchCallCount: Int
+    let skippedEmbeddingCount: Int
+}
+
+@available(macOS 14.0, iOS 17.0, *)
+private enum ExtractionTaskResult: Sendable {
+    case producer(FbankProducerResult)
+    case consumer(EmbeddingConsumerResult)
+}
+
+@available(macOS 14.0, iOS 17.0, *)
+struct OfflineEmbeddingExtractor: @unchecked Sendable {
     private let fbankModel: MLModel
     private let embeddingModel: MLModel
     private let pldaTransform: PLDATransform
@@ -334,59 +413,18 @@ struct OfflineEmbeddingExtractor {
         warmup: Bool
     ) async throws -> (embeddings: [TimedEmbedding], carryOut: EmbeddingSkipCarry?)
     where S.Element == SegmentationChunk {
-        var embeddings: [TimedEmbedding] = []
-        embeddings.reserveCapacity(config.embeddingBatchSize * 8)
-
-        let overlapThreshold: Float = 1e-3
-
         let maxPLDABatch = max(1, min(config.embeddingBatchSize, modelBatchLimit))
         let fbankBatchLimit = min(modelBatchLimit, 32)
-        var pendingEmbeddings: [[Float]] = []
-        var pendingMetadata: [OfflineEmbeddingPending] = []
-        pendingEmbeddings.reserveCapacity(maxPLDABatch)
-        pendingMetadata.reserveCapacity(maxPLDABatch)
 
-        var processedMasks = 0
-        var fallbackMaskCount = 0
-        var emptyMaskCount = 0
-        var accumulatedMaskFrames: Double = 0
-        let chunkSize = config.samplesPerWindow
-        let totalSamples = audioSource.sampleCount
-        var rowMajorScratch: [Float] = []
-        var transposedScratch: [Float] = []
-        var batchAudioInputs: [MLMultiArray] = []
-        var batchInfos: [OfflineChunkBatchInfo] = []
-        batchAudioInputs.reserveCapacity(fbankBatchLimit)
-        batchInfos.reserveCapacity(fbankBatchLimit)
-        let clock = ContinuousClock()
-        var fbankDuration: Duration = .zero
-        var maskPreparationDuration: Duration = .zero
-        var resampleDuration: Duration = .zero
-        var embeddingDuration: Duration = .zero
-        var pldaDuration: Duration = .zero
-        var evaluatedMaskCount = 0
-        var fbankWindowCount = 0
-        var fbankBatchCallCount = 0
-        var pldaOutputCount = 0
-        var pldaBatchCallCount = 0
-
-        // Cache for embedding skip strategy (maskSimilarity).
-        // Keyed by local speaker index (0..2 within each powerset chunk).
-        // Cleared between FBANK batches to prevent stale cross-batch hits,
-        // since speaker indices are local to each powerset chunk, not global IDs.
-        var embeddingCache: [Int: CachedSpeakerEmbedding] = [:]
         // Resume mid-batch: windows of the current batch already processed by a
         // previous call, and that call's cache. The first flush comes when the
         // GLOBAL batch completes, so later batch boundaries line up with a full pass.
-        var batchPhase = 0
+        let initialBatchPhase: Int
         if let carryIn, carryIn.batchPhase > 0, carryIn.batchPhase < fbankBatchLimit {
-            batchPhase = carryIn.batchPhase
-            for (slot, entry) in carryIn.entries {
-                embeddingCache[slot] = CachedSpeakerEmbedding(mask: entry.mask, embedding: entry.embedding)
-            }
+            initialBatchPhase = carryIn.batchPhase
+        } else {
+            initialBatchPhase = 0
         }
-        var carryOut: EmbeddingSkipCarry?
-        var skippedEmbeddingCount = 0
 
         // Hoist threshold extraction outside the hot loop — config is immutable during extraction.
         let skipThreshold: Float?
@@ -396,297 +434,189 @@ struct OfflineEmbeddingExtractor {
             skipThreshold = nil
         }
 
-        func performEmbeddingWarmup() throws {
-            let warmupAudioArray = try memoryOptimizer.createAlignedArray(
-                shape: fbankInputShape,
-                dataType: .float32
-            )
-            let warmupAudioPointer = warmupAudioArray.dataPointer.assumingMemoryBound(to: Float.self)
-            vDSP_vclr(warmupAudioPointer, 1, vDSP_Length(warmupAudioArray.count))
-
-            let warmupFbankFeatures = try runFbankModel(audioArray: warmupAudioArray)
-            let zeroWeights = [Float](repeating: 0, count: weightFrameCount)
-            let warmupWeightsArray = try prepareWeightsInput(weights: zeroWeights)
-            _ = try runEmbeddingModel(
-                fbankFeatures: warmupFbankFeatures,
-                weightsArray: warmupWeightsArray
-            )
+        do {
+            if warmup { try performEmbeddingWarmup() }
+        } catch {
+            logger.debug("Embedding warmup skipped due to error: \(error.localizedDescription)")
         }
 
-        func resolveFrameDuration(_ chunk: SegmentationChunk) -> Double {
-            if chunk.frameDuration > 0 {
-                return chunk.frameDuration
-            }
-            let frameCount = max(1, chunk.speakerWeights.count)
-            guard frameCount > 0 else {
-                return max(1e-3, config.windowDuration)
-            }
-            return config.windowDuration / Double(frameCount)
-        }
+        let fbankChannel = BoundedAsyncChannel<PreparedFbankBatch>(capacity: 1)
+        let streamBox = UncheckedSendableBox(value: segmentationStream)
 
-        func requiredMinFrames(for frameDuration: Double) -> Int {
-            guard frameDuration > 0 else {
-                return 1
-            }
-            let count = Int(ceil(config.minSegmentDuration / frameDuration))
-            return max(1, count)
-        }
+        let (producerResult, consumerResult): (FbankProducerResult, EmbeddingConsumerResult) =
+            try await withThrowingTaskGroup(of: ExtractionTaskResult.self) { group in
+                group.addTask(priority: .userInitiated) {
+                    do {
+                        let result = try await self.runFbankProducer(
+                            audioSource: audioSource,
+                            segmentationStream: streamBox.value,
+                            initialBatchPhase: initialBatchPhase,
+                            fbankBatchLimit: fbankBatchLimit,
+                            fbankChannel: fbankChannel
+                        )
+                        fbankChannel.finish()
+                        return .producer(result)
+                    } catch {
+                        fbankChannel.finish(throwing: error)
+                        throw error
+                    }
+                }
 
-        func flushPending() async throws {
-            guard !pendingEmbeddings.isEmpty else { return }
-            let pldaStart = clock.now
-            let rhoBatch = try await pldaTransform.transform(pendingEmbeddings, warmup: false)
-            pldaDuration += pldaStart.duration(to: clock.now)
-            pldaOutputCount += rhoBatch.count
-            pldaBatchCallCount += 1
-            guard rhoBatch.count == pendingMetadata.count else {
-                throw OfflineDiarizationError.processingFailed(
-                    "PldaRho batch size mismatch (expected \(pendingMetadata.count), got \(rhoBatch.count))"
-                )
-            }
+                group.addTask(priority: .userInitiated) {
+                    do {
+                        let result = try await self.runEmbeddingConsumer(
+                            fbankChannel: fbankChannel,
+                            carryIn: carryIn,
+                            captureCarryAfterChunk: captureCarryAfterChunk,
+                            fbankBatchLimit: fbankBatchLimit,
+                            maxPLDABatch: maxPLDABatch,
+                            skipThreshold: skipThreshold
+                        )
+                        return .consumer(result)
+                    } catch {
+                        fbankChannel.finish(throwing: error)
+                        throw error
+                    }
+                }
 
-            for (info, rho) in zip(pendingMetadata, rhoBatch) {
-                let timedEmbedding = TimedEmbedding(
-                    chunkIndex: info.chunkIndex,
-                    speakerIndex: info.speakerIndex,
-                    startFrame: info.startFrame,
-                    endFrame: info.endFrame,
-                    frameWeights: info.frameWeights,
-                    startTime: info.startTime,
-                    endTime: info.endTime,
-                    embedding256: info.embedding256,
-                    rho128: rho
-                )
-                embeddings.append(timedEmbedding)
-            }
+                var producerOutput: FbankProducerResult?
+                var consumerOutput: EmbeddingConsumerResult?
 
-            pendingEmbeddings.removeAll(keepingCapacity: true)
-            pendingMetadata.removeAll(keepingCapacity: true)
-        }
-
-        func processChunk(info: OfflineChunkBatchInfo, fbankFeatures: MLMultiArray) async throws {
-            let chunkSpeakerWeights = info.speakerWeights
-            guard !chunkSpeakerWeights.isEmpty else { return }
-            let frameCount = chunkSpeakerWeights.count
-            guard let speakerCount = chunkSpeakerWeights.first?.count, speakerCount > 0 else { return }
-
-            let minFramesForEmbedding = requiredMinFrames(for: info.frameDuration)
-
-            var baseMask = [Float](repeating: 0, count: frameCount)
-            var cleanMask = [Float](repeating: 0, count: frameCount)
-            let overlapFrames: [Bool]
-            if config.embeddingExcludeOverlap {
-                var frames = [Bool](repeating: false, count: frameCount)
-                for (frame, weights) in chunkSpeakerWeights.enumerated() {
-                    var active = 0
-                    for value in weights where value > overlapThreshold {
-                        active += 1
-                        if active > 1 {
-                            frames[frame] = true
-                            break
+                do {
+                    for try await result in group {
+                        switch result {
+                        case .producer(let stats):
+                            producerOutput = stats
+                        case .consumer(let output):
+                            consumerOutput = output
                         }
                     }
+                } catch {
+                    group.cancelAll()
+                    fbankChannel.finish(throwing: error)
+                    throw error
                 }
-                overlapFrames = frames
-            } else {
-                overlapFrames = []
-            }
 
-            let totalWeightCount = frameCount * speakerCount
-            guard totalWeightCount > 0 else { return }
-
-            if rowMajorScratch.count < totalWeightCount {
-                rowMajorScratch = [Float](repeating: 0, count: totalWeightCount)
-            }
-            if transposedScratch.count < totalWeightCount {
-                transposedScratch = [Float](repeating: 0, count: totalWeightCount)
-            }
-
-            rowMajorScratch.withUnsafeMutableBufferPointer { rowMajorBuffer in
-                transposedScratch.withUnsafeMutableBufferPointer { transposedBuffer in
-                    guard
-                        let rowMajorPointer = rowMajorBuffer.baseAddress,
-                        let transposedPointer = transposedBuffer.baseAddress
-                    else { return }
-
-                    vDSP_vclr(rowMajorPointer, 1, vDSP_Length(totalWeightCount))
-
-                    for (frameIndex, weights) in chunkSpeakerWeights.enumerated() {
-                        let destination = rowMajorPointer.advanced(by: frameIndex * speakerCount)
-                        let copyCount = min(weights.count, speakerCount)
-                        weights.withUnsafeBufferPointer { rowPointer in
-                            guard let rowPtrBase = rowPointer.baseAddress, copyCount > 0 else { return }
-                            destination.update(from: rowPtrBase, count: copyCount)
-                        }
-                    }
-
-                    // 2026-08-20 MimicScribe fork divergence — the THIRD #523 revert.
-                    // Upstream's (speakerCount, frameCount) is the correct transpose of a
-                    // frame-major [frameCount x speakerCount] buffer and yields true
-                    // per-slot masks. The pre-#523 argument order below does NOT: for
-                    // F=589, S=3 it makes slot k read three ~1.1 s time bands of the
-                    // window with all slots' weights interleaved — a speaker-agnostic
-                    // time-slice embedding. MimicScribe's SAS clusterer (chunk AHC +
-                    // VBx on these vectors) was tuned on that accident, and measured
-                    // against it the correct masks are LESS separable for our use:
-                    // within-speaker cohesion drops on every corpus file (mass-matched
-                    // sbrmv spk01 0.813 -> 0.664) and the ship gate loses 4-5 real
-                    // speakers in every arm (AHC cut, slot floor, VBx grid, hybrid).
-                    // Kept deliberately, as intentional time-band embedding, until a
-                    // replacement extraction is measured. See mimicscribe
-                    // docs/LOAD_BEARING.md (FluidAudio bump, 2026-08-20).
-                    vDSP_mtrans(
-                        rowMajorPointer,
-                        1,
-                        transposedPointer,
-                        1,
-                        vDSP_Length(frameCount),
-                        vDSP_Length(speakerCount)
+                guard let producerOutput, let consumerOutput else {
+                    throw OfflineDiarizationError.processingFailed(
+                        "Embedding extraction task group finished without both producer and consumer outputs"
                     )
                 }
+                return (producerOutput, consumerOutput)
             }
 
-            for speakerIndex in 0..<speakerCount {
-                evaluatedMaskCount += 1
-                let maskStart = clock.now
-
-                let columnOffset = speakerIndex * frameCount
-                transposedScratch.withUnsafeBufferPointer { transposedBuffer in
-                    baseMask.withUnsafeMutableBufferPointer { pointer in
-                        guard
-                            let transposedBase = transposedBuffer.baseAddress,
-                            let destBase = pointer.baseAddress
-                        else { return }
-                        let columnPointer = transposedBase.advanced(by: columnOffset)
-                        destBase.update(from: columnPointer, count: frameCount)
-                    }
-                }
-
-                let baseSum = VDSPOperations.sum(baseMask)
-                if baseSum <= 0 {
-                    maskPreparationDuration += maskStart.duration(to: clock.now)
-                    emptyMaskCount += 1
-                    continue
-                }
-
-                cleanMask = baseMask
-                if config.embeddingExcludeOverlap {
-                    for frame in 0..<frameCount where overlapFrames[frame] {
-                        cleanMask[frame] = 0
-                    }
-                }
-
-                let cleanSum = VDSPOperations.sum(cleanMask)
-                // 2026-08-07 MimicScribe fork divergence — #523's minActiveRatio filter +
-                // binary-argmax masks delete ALL embeddings for sparse speakers (hard
-                // ship-gate: 9 merge regressions, sparsest speaker lost in 6/57 files; both
-                // changes needed reverting, ratio alone insufficient); transpose fix from the
-                // same PR deliberately KEPT; revisit only with a sparse-speaker-preserving
-                // alternative (e.g. per-speaker best-N-windows floor instead of a flat ratio).
-                // let minActiveRatio: Float = 0.2
-                // if cleanSum < Float(frameCount) * minActiveRatio {
-                //     maskPreparationDuration += maskStart.duration(to: clock.now)
-                //     emptyMaskCount += 1
-                //     continue
-                // }
-                let maskToUse: [Float]
-                let maskSum: Float
-                if cleanSum >= Float(minFramesForEmbedding) {
-                    maskToUse = cleanMask
-                    maskSum = cleanSum
-                } else {
-                    maskToUse = baseMask
-                    maskSum = baseSum
-                    fallbackMaskCount += 1
-                }
-
-                let maskPrepEnd = clock.now
-                maskPreparationDuration += maskStart.duration(to: maskPrepEnd)
-
-                if maskSum <= 0 {
-                    emptyMaskCount += 1
-                    continue
-                }
-
-                let resampleStart = maskPrepEnd
-                let resampledMask = WeightInterpolation.resample(maskToUse, to: weightFrameCount)
-                let maskEnergy = VDSPOperations.sum(resampledMask)
-                let resampleEnd = clock.now
-                resampleDuration += resampleStart.duration(to: resampleEnd)
-                if maskEnergy <= 0 {
-                    emptyMaskCount += 1
-                    continue
-                }
-
-                // Check if we can reuse a cached embedding instead of running the model.
-                // Compares against the mask that PRODUCED the cached embedding (not a rolling
-                // previous mask) to prevent drift: M1→M2→M3 each differ by 5%, but M3 vs M1
-                // could differ by 15%. Pinning to the generating mask detects cumulative drift.
-                let embedding256: [Float]
-                if let threshold = skipThreshold,
-                    let cached = embeddingCache[speakerIndex],
-                    maskCosineSimilarity(maskToUse, cached.mask) >= threshold
-                {
-                    embedding256 = cached.embedding
-                    skippedEmbeddingCount += 1
-                } else {
-                    let embeddingStart = resampleEnd
-                    let weightsArray = try prepareWeightsInput(weights: resampledMask)
-                    embedding256 = try runEmbeddingModel(
-                        fbankFeatures: fbankFeatures,
-                        weightsArray: weightsArray
-                    )
-                    let embeddingEnd = clock.now
-                    embeddingDuration += embeddingStart.duration(to: embeddingEnd)
-
-                    // Cache the pre-resample mask that generated this embedding. The model
-                    // actually receives the resampled version, but cosine similarity is
-                    // approximately preserved through WeightInterpolation.resample's
-                    // deterministic linear interpolation. The skip condition is conservative:
-                    // pre-resample similarity ≥ threshold implies post-resample similarity,
-                    // but not vice versa — so we may miss some valid skips, never reuse wrongly.
-                    if skipThreshold != nil {
-                        embeddingCache[speakerIndex] = CachedSpeakerEmbedding(
-                            mask: maskToUse, embedding: embedding256)
-                    }
-                }
-
-                let firstActive = maskToUse.firstIndex(where: { $0 > overlapThreshold }) ?? 0
-                let lastActive = maskToUse.lastIndex(where: { $0 > overlapThreshold }) ?? firstActive
-                let startTime = info.chunkOffsetSeconds + Double(firstActive) * info.frameDuration
-                let endTime = info.chunkOffsetSeconds + Double(lastActive + 1) * info.frameDuration
-
-                processedMasks += 1
-                accumulatedMaskFrames += Double(maskSum)
-
-                pendingEmbeddings.append(embedding256)
-                pendingMetadata.append(
-                    OfflineEmbeddingPending(
-                        chunkIndex: info.chunkIndex,
-                        speakerIndex: speakerIndex,
-                        startFrame: firstActive,
-                        endFrame: lastActive,
-                        frameWeights: maskToUse,
-                        startTime: startTime,
-                        endTime: endTime,
-                        embedding256: embedding256
-                    )
-                )
-
-                if pendingEmbeddings.count == maxPLDABatch {
-                    try await flushPending()
-                }
-            }
+        if consumerResult.processedMasks > 0 {
+            let meanMaskFrames = consumerResult.accumulatedMaskFrames / Double(consumerResult.processedMasks)
+            let meanString = String(format: "%.2f", meanMaskFrames)
+            logger.debug(
+                "Embedding masks generated: \(consumerResult.embeddings.count) (meanActiveFrames=\(meanString), fallbackMasks=\(consumerResult.fallbackMaskCount), emptyMasks=\(consumerResult.emptyMaskCount))"
+            )
+        } else {
+            logger.debug("Embedding extractor produced no valid speaker masks")
         }
 
-        func flushFbankBatch() async throws {
-            guard !batchAudioInputs.isEmpty else { return }
+        if producerResult.fbankWindowCount > 0 || consumerResult.evaluatedMaskCount > 0
+            || consumerResult.pldaOutputCount > 0
+        {
+            let fbankMs = Self.milliseconds(from: producerResult.fbankDuration)
+            let maskPrepMs = Self.milliseconds(from: consumerResult.maskPreparationDuration)
+            let resampleMs = Self.milliseconds(from: consumerResult.resampleDuration)
+            let embeddingMs = Self.milliseconds(from: consumerResult.embeddingDuration)
+            let pldaMs = Self.milliseconds(from: consumerResult.pldaDuration)
+
+            let fbankPerWindow =
+                producerResult.fbankWindowCount > 0 ? fbankMs / Double(producerResult.fbankWindowCount) : 0
+            let maskPrepPerEval =
+                consumerResult.evaluatedMaskCount > 0 ? maskPrepMs / Double(consumerResult.evaluatedMaskCount) : 0
+            let resamplePerValid =
+                consumerResult.processedMasks > 0 ? resampleMs / Double(consumerResult.processedMasks) : 0
+            let embeddingPerValid =
+                consumerResult.processedMasks > 0 ? embeddingMs / Double(consumerResult.processedMasks) : 0
+            let pldaPerValid =
+                consumerResult.processedMasks > 0 ? pldaMs / Double(consumerResult.processedMasks) : 0
+            let message =
+                """
+                Embedding timings: fbankTotal=\(String(format: "%.2f", fbankMs))ms (perWindow=\(String(format: "%.3f", fbankPerWindow))ms), \
+                maskPrepTotal=\(String(format: "%.2f", maskPrepMs))ms (perEval=\(String(format: "%.3f", maskPrepPerEval))ms), \
+                resampleTotal=\(String(format: "%.2f", resampleMs))ms (perValid=\(String(format: "%.3f", resamplePerValid))ms), \
+                embeddingTotal=\(String(format: "%.2f", embeddingMs))ms (perValid=\(String(format: "%.3f", embeddingPerValid))ms), \
+                pldaTotal=\(String(format: "%.2f", pldaMs))ms (perValid=\(String(format: "%.3f", pldaPerValid))ms), \
+                batches(fbank=\(producerResult.fbankBatchCallCount), plda=\(consumerResult.pldaBatchCallCount))\(consumerResult.skippedEmbeddingCount > 0 ? ", skipped=\(consumerResult.skippedEmbeddingCount)/\(consumerResult.processedMasks)" : "")
+                """
+            logger.debug(message)
+            Self.emitProfileLog(message)
+        }
+
+        return (consumerResult.embeddings, consumerResult.carryOut)
+    }
+
+    private func performEmbeddingWarmup() throws {
+        let warmupAudioArray = try memoryOptimizer.createAlignedArray(
+            shape: fbankInputShape,
+            dataType: .float32
+        )
+        let warmupAudioPointer = warmupAudioArray.dataPointer.assumingMemoryBound(to: Float.self)
+        vDSP_vclr(warmupAudioPointer, 1, vDSP_Length(warmupAudioArray.count))
+
+        let warmupFbankFeatures = try runFbankModel(audioArray: warmupAudioArray)
+        let zeroWeights = [Float](repeating: 0, count: weightFrameCount)
+        let warmupWeightsArray = try prepareWeightsInput(weights: zeroWeights)
+        _ = try runEmbeddingModel(
+            fbankFeatures: warmupFbankFeatures,
+            weightsArray: warmupWeightsArray
+        )
+    }
+
+    private func resolveFrameDuration(_ chunk: SegmentationChunk) -> Double {
+        if chunk.frameDuration > 0 {
+            return chunk.frameDuration
+        }
+        let frameCount = max(1, chunk.speakerWeights.count)
+        guard frameCount > 0 else {
+            return max(1e-3, config.windowDuration)
+        }
+        return config.windowDuration / Double(frameCount)
+    }
+
+    private func requiredMinFrames(for frameDuration: Double) -> Int {
+        guard frameDuration > 0 else {
+            return 1
+        }
+        let count = Int(ceil(config.minSegmentDuration / frameDuration))
+        return max(1, count)
+    }
+
+    private func runFbankProducer<S: AsyncSequence>(
+        audioSource: AudioSampleSource,
+        segmentationStream: S,
+        initialBatchPhase: Int,
+        fbankBatchLimit: Int,
+        fbankChannel: BoundedAsyncChannel<PreparedFbankBatch>
+    ) async throws -> FbankProducerResult where S.Element == SegmentationChunk {
+        let chunkSize = config.samplesPerWindow
+        let totalSamples = audioSource.sampleCount
+        let clock = ContinuousClock()
+
+        var batchAudioInputs: [MLMultiArray] = []
+        var batchInfos: [OfflineChunkBatchInfo] = []
+        batchAudioInputs.reserveCapacity(fbankBatchLimit)
+        batchInfos.reserveCapacity(fbankBatchLimit)
+
+        var batchPhase = initialBatchPhase
+        var fbankDuration: Duration = .zero
+        var fbankWindowCount = 0
+        var fbankBatchCallCount = 0
+
+        func flushFbankBatch() async throws -> Bool {
+            guard !batchAudioInputs.isEmpty else { return true }
 
             let fbankStart = clock.now
-            var fbankOutputs: [MLMultiArray?] = try runFbankBatch(audioArrays: batchAudioInputs).map(Optional.some)
-            fbankDuration += fbankStart.duration(to: clock.now)
+            let fbankOutputs: [MLMultiArray?] = try runFbankBatch(audioArrays: batchAudioInputs).map(Optional.some)
+            let batchDuration = fbankStart.duration(to: clock.now)
+            fbankDuration += batchDuration
             fbankBatchCallCount += 1
             batchAudioInputs.removeAll(keepingCapacity: true)
+
             guard fbankOutputs.count == batchInfos.count else {
                 batchInfos.removeAll(keepingCapacity: true)
                 throw OfflineDiarizationError.processingFailed(
@@ -694,41 +624,18 @@ struct OfflineEmbeddingExtractor {
                 )
             }
 
-            for index in 0..<batchInfos.count {
-                if let fbankFeatures = fbankOutputs[index] {
-                    try await processChunk(info: batchInfos[index], fbankFeatures: fbankFeatures)
-                }
-                fbankOutputs[index] = nil
-                if let captureCarryAfterChunk, batchInfos[index].chunkIndex == captureCarryAfterChunk {
-                    let phase = batchPhase + index + 1
-                    carryOut =
-                        phase >= fbankBatchLimit
-                        ? .empty
-                        : EmbeddingSkipCarry(
-                            entries: embeddingCache.mapValues {
-                                EmbeddingSkipCarry.Entry(mask: $0.mask, embedding: $0.embedding)
-                            },
-                            batchPhase: phase)
-                }
-            }
-
-            // Clear embedding skip cache AFTER processing this batch, before the next.
-            // Speaker indices are LOCAL to each powerset chunk (0, 1, 2) — not global IDs.
-            // Within a batch, consecutive overlapping windows share audio so speaker ordering
-            // is stable and cache hits are valid. Across batch boundaries the audio region
-            // shifts and speaker index assignments may change.
-            if skipThreshold != nil {
-                embeddingCache.removeAll(keepingCapacity: true)
-            }
+            let infos = batchInfos
+            batchInfos.removeAll(keepingCapacity: true)
+            let startingPhase = batchPhase
             batchPhase = 0
 
-            batchInfos.removeAll(keepingCapacity: true)
-        }
-
-        do {
-            if warmup { try performEmbeddingWarmup() }
-        } catch {
-            logger.debug("Embedding warmup skipped due to error: \(error.localizedDescription)")
+            let preparedBatch = PreparedFbankBatch(
+                infos: infos,
+                fbankOutputs: fbankOutputs,
+                fbankDuration: batchDuration,
+                batchPhase: startingPhase
+            )
+            return try await fbankChannel.send(preparedBatch)
         }
 
         for try await chunk in segmentationStream {
@@ -782,49 +689,359 @@ struct OfflineEmbeddingExtractor {
             )
 
             if batchPhase + batchAudioInputs.count == fbankBatchLimit {
-                try await flushFbankBatch()
+                guard try await flushFbankBatch() else { break }
             }
         }
 
-        try await flushFbankBatch()
-        try await flushPending()
+        _ = try await flushFbankBatch()
 
-        if processedMasks > 0 {
-            let meanMaskFrames = accumulatedMaskFrames / Double(processedMasks)
-            let meanString = String(format: "%.2f", meanMaskFrames)
-            logger.debug(
-                "Embedding masks generated: \(embeddings.count) (meanActiveFrames=\(meanString), fallbackMasks=\(fallbackMaskCount), emptyMasks=\(emptyMaskCount))"
+        return FbankProducerResult(
+            fbankDuration: fbankDuration,
+            fbankWindowCount: fbankWindowCount,
+            fbankBatchCallCount: fbankBatchCallCount
+        )
+    }
+
+    private func runEmbeddingConsumer(
+        fbankChannel: BoundedAsyncChannel<PreparedFbankBatch>,
+        carryIn: EmbeddingSkipCarry?,
+        captureCarryAfterChunk: Int?,
+        fbankBatchLimit: Int,
+        maxPLDABatch: Int,
+        skipThreshold: Float?
+    ) async throws -> EmbeddingConsumerResult {
+        let clock = ContinuousClock()
+        var state = EmbeddingConsumerState(
+            estimatedEmbeddingCapacity: config.embeddingBatchSize * 8,
+            maxPLDABatch: maxPLDABatch
+        )
+
+        // Cache for embedding skip strategy (maskSimilarity).
+        // Keyed by local speaker index (0..2 within each powerset chunk).
+        // Cleared between FBANK batches to prevent stale cross-batch hits,
+        // since speaker indices are local to each powerset chunk, not global IDs.
+        if let carryIn, carryIn.batchPhase > 0, carryIn.batchPhase < fbankBatchLimit {
+            for (slot, entry) in carryIn.entries {
+                state.embeddingCache[slot] = CachedSpeakerEmbedding(
+                    mask: entry.mask,
+                    embedding: entry.embedding
+                )
+            }
+        }
+
+        for try await var batch in fbankChannel {
+            for index in 0..<batch.infos.count {
+                try Task.checkCancellation()
+                if let fbankFeatures = batch.fbankOutputs[index] {
+                    try await processChunk(
+                        info: batch.infos[index],
+                        fbankFeatures: fbankFeatures,
+                        maxPLDABatch: maxPLDABatch,
+                        skipThreshold: skipThreshold,
+                        clock: clock,
+                        state: &state
+                    )
+                }
+                batch.fbankOutputs[index] = nil
+                if let captureCarryAfterChunk, batch.infos[index].chunkIndex == captureCarryAfterChunk {
+                    let phase = batch.batchPhase + index + 1
+                    state.carryOut =
+                        phase >= fbankBatchLimit
+                        ? .empty
+                        : EmbeddingSkipCarry(
+                            entries: state.embeddingCache.mapValues {
+                                EmbeddingSkipCarry.Entry(mask: $0.mask, embedding: $0.embedding)
+                            },
+                            batchPhase: phase)
+                }
+            }
+
+            // Clear embedding skip cache AFTER processing this batch, before the next.
+            // Speaker indices are LOCAL to each powerset chunk (0, 1, 2) — not global IDs.
+            // Within a batch, consecutive overlapping windows share audio so speaker ordering
+            // is stable and cache hits are valid. Across batch boundaries the audio region
+            // shifts and speaker index assignments may change.
+            if skipThreshold != nil {
+                state.embeddingCache.removeAll(keepingCapacity: true)
+            }
+        }
+
+        try await flushPending(clock: clock, state: &state)
+
+        return EmbeddingConsumerResult(
+            embeddings: state.embeddings,
+            carryOut: state.carryOut,
+            processedMasks: state.processedMasks,
+            fallbackMaskCount: state.fallbackMaskCount,
+            emptyMaskCount: state.emptyMaskCount,
+            accumulatedMaskFrames: state.accumulatedMaskFrames,
+            maskPreparationDuration: state.maskPreparationDuration,
+            resampleDuration: state.resampleDuration,
+            embeddingDuration: state.embeddingDuration,
+            pldaDuration: state.pldaDuration,
+            evaluatedMaskCount: state.evaluatedMaskCount,
+            pldaOutputCount: state.pldaOutputCount,
+            pldaBatchCallCount: state.pldaBatchCallCount,
+            skippedEmbeddingCount: state.skippedEmbeddingCount
+        )
+    }
+
+    private func flushPending(
+        clock: ContinuousClock,
+        state: inout EmbeddingConsumerState
+    ) async throws {
+        guard !state.pendingEmbeddings.isEmpty else { return }
+        let pldaStart = clock.now
+        let rhoBatch = try await pldaTransform.transform(state.pendingEmbeddings, warmup: false)
+        state.pldaDuration += pldaStart.duration(to: clock.now)
+        state.pldaOutputCount += rhoBatch.count
+        state.pldaBatchCallCount += 1
+        guard rhoBatch.count == state.pendingMetadata.count else {
+            throw OfflineDiarizationError.processingFailed(
+                "PldaRho batch size mismatch (expected \(state.pendingMetadata.count), got \(rhoBatch.count))"
             )
+        }
+
+        for (info, rho) in zip(state.pendingMetadata, rhoBatch) {
+            let timedEmbedding = TimedEmbedding(
+                chunkIndex: info.chunkIndex,
+                speakerIndex: info.speakerIndex,
+                startFrame: info.startFrame,
+                endFrame: info.endFrame,
+                frameWeights: info.frameWeights,
+                startTime: info.startTime,
+                endTime: info.endTime,
+                embedding256: info.embedding256,
+                rho128: rho
+            )
+            state.embeddings.append(timedEmbedding)
+        }
+
+        state.pendingEmbeddings.removeAll(keepingCapacity: true)
+        state.pendingMetadata.removeAll(keepingCapacity: true)
+    }
+
+    private func processChunk(
+        info: OfflineChunkBatchInfo,
+        fbankFeatures: MLMultiArray,
+        maxPLDABatch: Int,
+        skipThreshold: Float?,
+        clock: ContinuousClock,
+        state: inout EmbeddingConsumerState
+    ) async throws {
+        let overlapThreshold: Float = 1e-3
+        let chunkSpeakerWeights = info.speakerWeights
+        guard !chunkSpeakerWeights.isEmpty else { return }
+        let frameCount = chunkSpeakerWeights.count
+        guard let speakerCount = chunkSpeakerWeights.first?.count, speakerCount > 0 else { return }
+
+        let minFramesForEmbedding = requiredMinFrames(for: info.frameDuration)
+
+        var baseMask = [Float](repeating: 0, count: frameCount)
+        var cleanMask = [Float](repeating: 0, count: frameCount)
+        let overlapFrames: [Bool]
+        if config.embeddingExcludeOverlap {
+            var frames = [Bool](repeating: false, count: frameCount)
+            for (frame, weights) in chunkSpeakerWeights.enumerated() {
+                var active = 0
+                for value in weights where value > overlapThreshold {
+                    active += 1
+                    if active > 1 {
+                        frames[frame] = true
+                        break
+                    }
+                }
+            }
+            overlapFrames = frames
         } else {
-            logger.debug("Embedding extractor produced no valid speaker masks")
+            overlapFrames = []
         }
 
-        if fbankWindowCount > 0 || evaluatedMaskCount > 0 || pldaOutputCount > 0 {
-            let fbankMs = Self.milliseconds(from: fbankDuration)
-            let maskPrepMs = Self.milliseconds(from: maskPreparationDuration)
-            let resampleMs = Self.milliseconds(from: resampleDuration)
-            let embeddingMs = Self.milliseconds(from: embeddingDuration)
-            let pldaMs = Self.milliseconds(from: pldaDuration)
+        let totalWeightCount = frameCount * speakerCount
+        guard totalWeightCount > 0 else { return }
 
-            let fbankPerWindow = fbankWindowCount > 0 ? fbankMs / Double(fbankWindowCount) : 0
-            let maskPrepPerEval = evaluatedMaskCount > 0 ? maskPrepMs / Double(evaluatedMaskCount) : 0
-            let resamplePerValid = processedMasks > 0 ? resampleMs / Double(processedMasks) : 0
-            let embeddingPerValid = processedMasks > 0 ? embeddingMs / Double(processedMasks) : 0
-            let pldaPerValid = processedMasks > 0 ? pldaMs / Double(processedMasks) : 0
-            let message =
-                """
-                Embedding timings: fbankTotal=\(String(format: "%.2f", fbankMs))ms (perWindow=\(String(format: "%.3f", fbankPerWindow))ms), \
-                maskPrepTotal=\(String(format: "%.2f", maskPrepMs))ms (perEval=\(String(format: "%.3f", maskPrepPerEval))ms), \
-                resampleTotal=\(String(format: "%.2f", resampleMs))ms (perValid=\(String(format: "%.3f", resamplePerValid))ms), \
-                embeddingTotal=\(String(format: "%.2f", embeddingMs))ms (perValid=\(String(format: "%.3f", embeddingPerValid))ms), \
-                pldaTotal=\(String(format: "%.2f", pldaMs))ms (perValid=\(String(format: "%.3f", pldaPerValid))ms), \
-                batches(fbank=\(fbankBatchCallCount), plda=\(pldaBatchCallCount))\(skippedEmbeddingCount > 0 ? ", skipped=\(skippedEmbeddingCount)/\(processedMasks)" : "")
-                """
-            logger.debug(message)
-            Self.emitProfileLog(message)
+        if state.rowMajorScratch.count < totalWeightCount {
+            state.rowMajorScratch = [Float](repeating: 0, count: totalWeightCount)
+        }
+        if state.transposedScratch.count < totalWeightCount {
+            state.transposedScratch = [Float](repeating: 0, count: totalWeightCount)
         }
 
-        return (embeddings, carryOut)
+        state.rowMajorScratch.withUnsafeMutableBufferPointer { rowMajorBuffer in
+            state.transposedScratch.withUnsafeMutableBufferPointer { transposedBuffer in
+                guard
+                    let rowMajorPointer = rowMajorBuffer.baseAddress,
+                    let transposedPointer = transposedBuffer.baseAddress
+                else { return }
+
+                vDSP_vclr(rowMajorPointer, 1, vDSP_Length(totalWeightCount))
+
+                for (frameIndex, weights) in chunkSpeakerWeights.enumerated() {
+                    let destination = rowMajorPointer.advanced(by: frameIndex * speakerCount)
+                    let copyCount = min(weights.count, speakerCount)
+                    weights.withUnsafeBufferPointer { rowPointer in
+                        guard let rowPtrBase = rowPointer.baseAddress, copyCount > 0 else { return }
+                        destination.update(from: rowPtrBase, count: copyCount)
+                    }
+                }
+
+                // 2026-08-20 MimicScribe fork divergence — the THIRD #523 revert.
+                // Upstream's (speakerCount, frameCount) is the correct transpose of a
+                // frame-major [frameCount x speakerCount] buffer and yields true
+                // per-slot masks. The pre-#523 argument order below does NOT: for
+                // F=589, S=3 it makes slot k read three ~1.1 s time bands of the
+                // window with all slots' weights interleaved — a speaker-agnostic
+                // time-slice embedding. MimicScribe's SAS clusterer (chunk AHC +
+                // VBx on these vectors) was tuned on that accident, and measured
+                // against it the correct masks are LESS separable for our use:
+                // within-speaker cohesion drops on every corpus file (mass-matched
+                // sbrmv spk01 0.813 -> 0.664) and the ship gate loses 4-5 real
+                // speakers in every arm (AHC cut, slot floor, VBx grid, hybrid).
+                // Kept deliberately, as intentional time-band embedding, until a
+                // replacement extraction is measured. See mimicscribe
+                // docs/LOAD_BEARING.md (FluidAudio bump, 2026-08-20).
+                vDSP_mtrans(
+                    rowMajorPointer,
+                    1,
+                    transposedPointer,
+                    1,
+                    vDSP_Length(frameCount),
+                    vDSP_Length(speakerCount)
+                )
+            }
+        }
+
+        for speakerIndex in 0..<speakerCount {
+            state.evaluatedMaskCount += 1
+            let maskStart = clock.now
+
+            let columnOffset = speakerIndex * frameCount
+            state.transposedScratch.withUnsafeBufferPointer { transposedBuffer in
+                baseMask.withUnsafeMutableBufferPointer { pointer in
+                    guard
+                        let transposedBase = transposedBuffer.baseAddress,
+                        let destBase = pointer.baseAddress
+                    else { return }
+                    let columnPointer = transposedBase.advanced(by: columnOffset)
+                    destBase.update(from: columnPointer, count: frameCount)
+                }
+            }
+
+            let baseSum = VDSPOperations.sum(baseMask)
+            if baseSum <= 0 {
+                state.maskPreparationDuration += maskStart.duration(to: clock.now)
+                state.emptyMaskCount += 1
+                continue
+            }
+
+            cleanMask = baseMask
+            if config.embeddingExcludeOverlap {
+                for frame in 0..<frameCount where overlapFrames[frame] {
+                    cleanMask[frame] = 0
+                }
+            }
+
+            let cleanSum = VDSPOperations.sum(cleanMask)
+            // 2026-08-07 MimicScribe fork divergence — #523's minActiveRatio filter +
+            // binary-argmax masks delete ALL embeddings for sparse speakers (hard
+            // ship-gate: 9 merge regressions, sparsest speaker lost in 6/57 files; both
+            // changes needed reverting, ratio alone insufficient); transpose fix from the
+            // same PR deliberately KEPT; revisit only with a sparse-speaker-preserving
+            // alternative (e.g. per-speaker best-N-windows floor instead of a flat ratio).
+            // let minActiveRatio: Float = 0.2
+            // if cleanSum < Float(frameCount) * minActiveRatio {
+            //     maskPreparationDuration += maskStart.duration(to: clock.now)
+            //     emptyMaskCount += 1
+            //     continue
+            // }
+            let maskToUse: [Float]
+            let maskSum: Float
+            if cleanSum >= Float(minFramesForEmbedding) {
+                maskToUse = cleanMask
+                maskSum = cleanSum
+            } else {
+                maskToUse = baseMask
+                maskSum = baseSum
+                state.fallbackMaskCount += 1
+            }
+
+            let maskPrepEnd = clock.now
+            state.maskPreparationDuration += maskStart.duration(to: maskPrepEnd)
+
+            if maskSum <= 0 {
+                state.emptyMaskCount += 1
+                continue
+            }
+
+            let resampleStart = maskPrepEnd
+            let resampledMask = WeightInterpolation.resample(maskToUse, to: weightFrameCount)
+            let maskEnergy = VDSPOperations.sum(resampledMask)
+            let resampleEnd = clock.now
+            state.resampleDuration += resampleStart.duration(to: resampleEnd)
+            if maskEnergy <= 0 {
+                state.emptyMaskCount += 1
+                continue
+            }
+
+            // Check if we can reuse a cached embedding instead of running the model.
+            // Compares against the mask that PRODUCED the cached embedding (not a rolling
+            // previous mask) to prevent drift: M1→M2→M3 each differ by 5%, but M3 vs M1
+            // could differ by 15%. Pinning to the generating mask detects cumulative drift.
+            let embedding256: [Float]
+            if let threshold = skipThreshold,
+                let cached = state.embeddingCache[speakerIndex],
+                maskCosineSimilarity(maskToUse, cached.mask) >= threshold
+            {
+                embedding256 = cached.embedding
+                state.skippedEmbeddingCount += 1
+            } else {
+                let embeddingStart = resampleEnd
+                let weightsArray = try prepareWeightsInput(weights: resampledMask)
+                embedding256 = try runEmbeddingModel(
+                    fbankFeatures: fbankFeatures,
+                    weightsArray: weightsArray
+                )
+                let embeddingEnd = clock.now
+                state.embeddingDuration += embeddingStart.duration(to: embeddingEnd)
+
+                // Cache the pre-resample mask that generated this embedding. The model
+                // actually receives the resampled version, but cosine similarity is
+                // approximately preserved through WeightInterpolation.resample's
+                // deterministic linear interpolation. The skip condition is conservative:
+                // pre-resample similarity ≥ threshold implies post-resample similarity,
+                // but not vice versa — so we may miss some valid skips, never reuse wrongly.
+                if skipThreshold != nil {
+                    state.embeddingCache[speakerIndex] = CachedSpeakerEmbedding(
+                        mask: maskToUse, embedding: embedding256)
+                }
+            }
+
+            let firstActive = maskToUse.firstIndex(where: { $0 > overlapThreshold }) ?? 0
+            let lastActive = maskToUse.lastIndex(where: { $0 > overlapThreshold }) ?? firstActive
+            let startTime = info.chunkOffsetSeconds + Double(firstActive) * info.frameDuration
+            let endTime = info.chunkOffsetSeconds + Double(lastActive + 1) * info.frameDuration
+
+            state.processedMasks += 1
+            state.accumulatedMaskFrames += Double(maskSum)
+
+            state.pendingEmbeddings.append(embedding256)
+            state.pendingMetadata.append(
+                OfflineEmbeddingPending(
+                    chunkIndex: info.chunkIndex,
+                    speakerIndex: speakerIndex,
+                    startFrame: firstActive,
+                    endFrame: lastActive,
+                    frameWeights: maskToUse,
+                    startTime: startTime,
+                    endTime: endTime,
+                    embedding256: embedding256
+                )
+            )
+
+            if state.pendingEmbeddings.count == maxPLDABatch {
+                try await flushPending(clock: clock, state: &state)
+            }
+        }
     }
 
     private func runFbankModel(

@@ -4,7 +4,7 @@ import Foundation
 import OSLog
 import os.signpost
 
-struct OfflineSegmentationProcessor {
+public struct OfflineSegmentationProcessor {
     private let logger = AppLogger(category: "OfflineSegmentation")
     private let signposter = OSSignposter(
         subsystem: "com.fluidaudio.diarization",
@@ -31,12 +31,26 @@ struct OfflineSegmentationProcessor {
     // reverting, ratio alone insufficient); transpose fix from the same PR
     // deliberately KEPT; revisit only with a sparse-speaker-preserving alternative
     // (e.g. per-speaker best-N-windows floor instead of a flat ratio).
-    // Pre-computed flat 3×8 mapping matrix for vectorized speaker activation:
-    // Matrix[speaker * powerset.count + class] = 1.0 if speaker in powerset[class], else 0.0
-    private static let speakerToClassMapping: [Float] = (0..<speakerCount).flatMap { speaker in
-        powerset.map { combination in
-            combination.contains(speaker) ? Float(1.0) : Float(0.0)
-        }
+    //
+    // Marginalize pyannote 3-speaker powerset class probabilities into soft per-speaker
+    // activations clamped to [0, 1] (3 scalar sums replacing a 3×8 cblas_sgemv).
+    public static func marginalizePowersetProbabilities(
+        _ probs: [Float],
+        classes: Int
+    ) -> (Float, Float, Float) {
+        let count = min(classes, probs.count)
+        let p1 = count > 1 ? probs[1] : 0
+        let p2 = count > 2 ? probs[2] : 0
+        let p3 = count > 3 ? probs[3] : 0
+        let p4 = count > 4 ? probs[4] : 0
+        let p5 = count > 5 ? probs[5] : 0
+        let p6 = count > 6 ? probs[6] : 0
+        let p7 = count > 7 ? probs[7] : 0
+        return (
+            min(max(p1 + p4 + p5 + p7, 0), 1),
+            min(max(p2 + p4 + p6 + p7, 0), 1),
+            min(max(p3 + p5 + p6 + p7, 0), 1)
+        )
     }
 
     func process(
@@ -109,7 +123,7 @@ struct OfflineSegmentationProcessor {
         let emptyClassIndex = 0
         let onsetThreshold = config.speechOnsetThreshold
 
-        let batchCapacity = 32
+        let batchCapacity = max(1, min(config.segmentation.batchSize, 32))
         var globalChunkIndex = 0
 
         let clock = ContinuousClock()
@@ -219,13 +233,8 @@ struct OfflineSegmentationProcessor {
         var batchOffsets: [Int] = []
         batchOffsets.reserveCapacity(batchCapacity)
 
-        // Hoisted per-frame scratch buffers reused across all batches, chunks, and frames.
-        var frameLogits: [Float] = []
-        var logProbabilityBuffer: [Float] = []
+        // Hoisted per-frame scratch buffer reused across all batches, chunks, and frames.
         var probabilityBuffer: [Float] = []
-        var logSumExpScratch: [Float] = []
-        var paddedProbabilityBuffer = [Float](repeating: 0, count: powersetCount)
-        var speakerActivationScratch = [Float](repeating: 0, count: speakerCount)
 
         do {
             if warmup { try await performWarmup() }
@@ -328,11 +337,8 @@ struct OfflineSegmentationProcessor {
                 )
             }
 
-            if frameLogits.count != classes {
-                frameLogits = [Float](repeating: 0, count: classes)
-                logProbabilityBuffer = [Float](repeating: 0, count: classes)
+            if probabilityBuffer.count != classes {
                 probabilityBuffer = [Float](repeating: 0, count: classes)
-                logSumExpScratch = [Float](repeating: 0, count: classes)
             }
             if logProbsArgmax.isEmpty, frames > 0 {
                 logProbsArgmax.reserveCapacity(estimatedChunks * frames)
@@ -366,64 +372,78 @@ struct OfflineSegmentationProcessor {
 
                 for frameIndex in 0..<frames {
                     let start = baseIndex + frameIndex * classes
-                    frameLogits.withUnsafeMutableBufferPointer { destination in
-                        guard let destinationBase = destination.baseAddress else { return }
-                        destinationBase.update(from: logitsPointer.advanced(by: start), count: classes)
-                    }
-
-                    let logSumExp = VDSPOperations.logSumExp(frameLogits, scratch: &logSumExpScratch)
-                    var shift = -logSumExp
-                    frameLogits.withUnsafeBufferPointer { source in
-                        logProbabilityBuffer.withUnsafeMutableBufferPointer { destination in
-                            guard
-                                let sourceBase = source.baseAddress,
-                                let destinationBase = destination.baseAddress
-                            else { return }
-                            vDSP_vsadd(
-                                sourceBase,
-                                1,
-                                &shift,
-                                destinationBase,
-                                1,
-                                vDSP_Length(classes)
-                            )
-                        }
-                    }
+                    let framePtr = logitsPointer.advanced(by: start)
 
                     var bestIndex = 0
                     if classes > 0 {
-                        var bestValue = logProbabilityBuffer[0]
+                        var maxVal = framePtr[0]
                         for cls in 1..<classes {
-                            let value = logProbabilityBuffer[cls]
-                            if value > bestValue {
-                                bestValue = value
+                            let value = framePtr[cls]
+                            if value > maxVal {
+                                maxVal = value
                                 bestIndex = cls
                             }
                         }
-                    }
-                    logProbsArgmax.append(Int32(bestIndex))
 
-                    logProbabilityBuffer.withUnsafeBufferPointer { source in
-                        probabilityBuffer.withUnsafeMutableBufferPointer { destination in
-                            guard
-                                let sourceBase = source.baseAddress,
-                                let destinationBase = destination.baseAddress
-                            else { return }
+                        var negMax = -maxVal
+                        var expSum: Float = 0
+                        probabilityBuffer.withUnsafeMutableBufferPointer { probBuf in
+                            guard let probBase = probBuf.baseAddress else { return }
+                            vDSP_vsadd(
+                                framePtr,
+                                1,
+                                &negMax,
+                                probBase,
+                                1,
+                                vDSP_Length(classes)
+                            )
                             var count = Int32(classes)
-                            vvexpf(destinationBase, sourceBase, &count)
-                        }
-                    }
-
-                    if retainLogProbs {
-                        chunkLogProbs[frameIndex].withUnsafeMutableBufferPointer { destination in
-                            logProbabilityBuffer.withUnsafeBufferPointer { source in
-                                guard
-                                    let destinationBase = destination.baseAddress,
-                                    let sourceBase = source.baseAddress
-                                else { return }
-                                destinationBase.update(from: sourceBase, count: classes)
+                            vvexpf(probBase, probBase, &count)
+                            vDSP_sve(probBase, 1, &expSum, vDSP_Length(classes))
+                            if expSum > 0 && expSum.isFinite {
+                                var invSum = 1.0 / expSum
+                                vDSP_vsmul(
+                                    probBase,
+                                    1,
+                                    &invSum,
+                                    probBase,
+                                    1,
+                                    vDSP_Length(classes)
+                                )
+                            } else {
+                                var uniform = 1.0 / Float(classes)
+                                vDSP_vfill(&uniform, probBase, 1, vDSP_Length(classes))
                             }
                         }
+
+                        logProbsArgmax.append(Int32(bestIndex))
+
+                        if retainLogProbs {
+                            chunkLogProbs[frameIndex].withUnsafeMutableBufferPointer { destination in
+                                guard let destinationBase = destination.baseAddress else { return }
+                                if expSum > 0 && expSum.isFinite {
+                                    var negLogSumExp = -(maxVal + log(expSum))
+                                    vDSP_vsadd(
+                                        framePtr,
+                                        1,
+                                        &negLogSumExp,
+                                        destinationBase,
+                                        1,
+                                        vDSP_Length(classes)
+                                    )
+                                } else {
+                                    var uniformLogProb = -log(Float(classes))
+                                    vDSP_vfill(
+                                        &uniformLogProb,
+                                        destinationBase,
+                                        1,
+                                        vDSP_Length(classes)
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        logProbsArgmax.append(0)
                     }
 
                     for cls in 0..<min(classes, classProbabilitySums.count) {
@@ -467,38 +487,14 @@ struct OfflineSegmentationProcessor {
                     // from the same PR deliberately KEPT; revisit only with a
                     // sparse-speaker-preserving alternative (e.g. per-speaker best-N-windows
                     // floor instead of a flat ratio).
-                    // Vectorized speaker activation using matrix-vector multiply
-                    // speakerActivations[speaker] = sum of probabilityBuffer[class] where speaker in powerset[class]
-                    // Handle case where model outputs fewer classes than powerset entries (e.g., 7 vs 8)
-                    let copyCount = min(classes, powersetCount)
-                    for index in 0..<copyCount {
-                        paddedProbabilityBuffer[index] = probabilityBuffer[index]
-                    }
-                    if copyCount < powersetCount {
-                        for index in copyCount..<powersetCount {
-                            paddedProbabilityBuffer[index] = 0
-                        }
-                    }
-
-                    VDSPOperations.matrixVectorMultiply(
-                        flatMatrix: Self.speakerToClassMapping,
-                        rows: speakerCount,
-                        columns: powersetCount,
-                        vector: paddedProbabilityBuffer,
-                        result: &speakerActivationScratch
+                    // Soft-probability powerset marginalization into per-speaker activities [0, 1].
+                    let (s0, s1, s2) = Self.marginalizePowersetProbabilities(
+                        probabilityBuffer,
+                        classes: classes
                     )
-                    for speaker in 0..<speakerCount {
-                        speakerActivationScratch[speaker] = min(max(speakerActivationScratch[speaker], 0), 1)
-                    }
-                    chunkSpeakerProbs[frameIndex].withUnsafeMutableBufferPointer { destination in
-                        speakerActivationScratch.withUnsafeBufferPointer { source in
-                            guard
-                                let destinationBase = destination.baseAddress,
-                                let sourceBase = source.baseAddress
-                            else { return }
-                            destinationBase.update(from: sourceBase, count: speakerCount)
-                        }
-                    }
+                    chunkSpeakerProbs[frameIndex][0] = s0
+                    chunkSpeakerProbs[frameIndex][1] = s1
+                    chunkSpeakerProbs[frameIndex][2] = s2
 
                     let speechProbability = max(0, min(1, 1 - emptyProbability))
                     if speechProbability >= onsetThreshold {

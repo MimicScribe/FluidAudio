@@ -293,14 +293,22 @@ public struct VBxClustering {
         var frameLogLikelihoods = [Double](repeating: 0, count: frameCount)
         var logInv = [Double](repeating: 0, count: speakerCount * dimension)
         var elbos = [Double](repeating: 0, count: max(maxIterations, 1))
-        let alphaCount = alpha.count
-        let invLCount = invL.count
+        var currentSpeakerCount = speakerCount
+        var currentSpeakerCountBlas = speakerCountBlas
+        var currentSpeakerLength = speakerLength
+        var activeToOriginal = Array(0..<speakerCount)
+        let deadClusterPiThreshold = 1e-12
 
         var previousElbo = -Double.greatestFiniteMagnitude
         var iterations = 0
 
         for iteration in 0..<maxIterations {
             iterations = iteration + 1
+            let activeSpeakerCount = currentSpeakerCount
+            let activeSpeakerCountBlas = currentSpeakerCountBlas
+            let activeSpeakerLength = currentSpeakerLength
+            let activeAlphaCount = activeSpeakerCount * dimension
+            let activeInvLCount = activeAlphaCount
 
             if iteration == 0 {
                 gamma.withUnsafeBufferPointer { gammaPtr in
@@ -315,10 +323,10 @@ public struct VBxClustering {
                                 CblasRowMajor,
                                 CblasTrans,
                                 frameCountBlas,
-                                speakerCountBlas,
+                                activeSpeakerCountBlas,
                                 1.0,
                                 gammaBase,
-                                speakerCountBlas,
+                                activeSpeakerCountBlas,
                                 onesBase,
                                 1,
                                 0.0,
@@ -330,7 +338,7 @@ public struct VBxClustering {
                 }
             }
 
-            for s in 0..<speakerCount {
+            for s in 0..<activeSpeakerCount {
                 let weight = ratio * gammaSum[s]
                 for d in 0..<dimension {
                     let idx = s * dimension + d
@@ -351,12 +359,12 @@ public struct VBxClustering {
                             CblasRowMajor,
                             CblasTrans,
                             CblasNoTrans,
-                            speakerCountBlas,
+                            activeSpeakerCountBlas,
                             dimensionBlas,
                             frameCountBlas,
                             1.0,
                             gammaBase,
-                            speakerCountBlas,
+                            activeSpeakerCountBlas,
                             rhoBase,
                             dimensionBlas,
                             0.0,
@@ -382,7 +390,7 @@ public struct VBxClustering {
                             1,
                             alphaBase,
                             1,
-                            vDSP_Length(alphaCount)
+                            vDSP_Length(activeAlphaCount)
                         )
                         var ratioScalar = ratio
                         vDSP_vsmulD(
@@ -391,7 +399,7 @@ public struct VBxClustering {
                             &ratioScalar,
                             alphaBase,
                             1,
-                            vDSP_Length(alphaCount)
+                            vDSP_Length(activeAlphaCount)
                         )
                     }
                 }
@@ -407,7 +415,7 @@ public struct VBxClustering {
                                 let phiBase = phiPtr.baseAddress,
                                 let scratchBase = scratchPtr.baseAddress
                             else { return }
-                            for s in 0..<speakerCount {
+                            for s in 0..<activeSpeakerCount {
                                 let offset = s * dimension
                                 vDSP_vsqD(
                                     alphaBase.advanced(by: offset),
@@ -456,7 +464,7 @@ public struct VBxClustering {
                             CblasNoTrans,
                             CblasTrans,
                             frameCountBlas,
-                            speakerCountBlas,
+                            activeSpeakerCountBlas,
                             dimensionBlas,
                             1.0,
                             rhoBase,
@@ -465,7 +473,7 @@ public struct VBxClustering {
                             dimensionBlas,
                             0.0,
                             gammaBase,
-                            speakerCountBlas
+                            activeSpeakerCountBlas
                         )
                     }
                 }
@@ -484,7 +492,7 @@ public struct VBxClustering {
                         &negativeHalf,
                         offsetBase,
                         1,
-                        speakerLength
+                        activeSpeakerLength
                     )
                 }
             }
@@ -502,9 +510,9 @@ public struct VBxClustering {
                         &threshold,
                         logBase,
                         1,
-                        speakerLength
+                        activeSpeakerLength
                     )
-                    var count = Int32(speakerCount)
+                    var count = Int32(activeSpeakerCount)
                     vvlog(logBase, logBase, &count)
                 }
             }
@@ -530,7 +538,7 @@ public struct VBxClustering {
                                     llBase: llBase
                                 )
 
-                                if frameCount * speakerCount >= 16_384 && frameCount >= 64 {
+                                if frameCount * activeSpeakerCount >= 16_384 && frameCount >= 64 {
                                     let workerCount = max(
                                         1,
                                         min(ProcessInfo.processInfo.activeProcessorCount, frameCount / 16)
@@ -545,8 +553,8 @@ public struct VBxClustering {
                                             startFrame: startFrame,
                                             endFrame: endFrame,
                                             buffers: buffers,
-                                            speakerCount: speakerCount,
-                                            speakerLength: speakerLength,
+                                            speakerCount: activeSpeakerCount,
+                                            speakerLength: activeSpeakerLength,
                                             fa: Fa
                                         )
                                     }
@@ -555,8 +563,8 @@ public struct VBxClustering {
                                         startFrame: 0,
                                         endFrame: frameCount,
                                         buffers: buffers,
-                                        speakerCount: speakerCount,
-                                        speakerLength: speakerLength,
+                                        speakerCount: activeSpeakerCount,
+                                        speakerLength: activeSpeakerLength,
                                         fa: Fa
                                     )
                                 }
@@ -583,10 +591,10 @@ public struct VBxClustering {
                             CblasRowMajor,
                             CblasTrans,
                             frameCountBlas,
-                            speakerCountBlas,
+                            activeSpeakerCountBlas,
                             1.0,
                             gammaBase,
-                            speakerCountBlas,
+                            activeSpeakerCountBlas,
                             onesBase,
                             1,
                             0.0,
@@ -603,26 +611,26 @@ public struct VBxClustering {
                         let sumBase = sumPtr.baseAddress,
                         let piBase = piPtr.baseAddress
                     else { return }
-                    piBase.update(from: sumBase, count: speakerCount)
+                    piBase.update(from: sumBase, count: activeSpeakerCount)
                 }
             }
 
             var piSum = 0.0
             pi.withUnsafeBufferPointer { piPtr in
                 guard let piBase = piPtr.baseAddress else { return }
-                vDSP_sveD(piBase, 1, &piSum, speakerLength)
+                vDSP_sveD(piBase, 1, &piSum, activeSpeakerLength)
             }
             if piSum > 0.0 && piSum.isFinite {
                 var inv = 1.0 / piSum
                 pi.withUnsafeMutableBufferPointer { piPtr in
                     guard let piBase = piPtr.baseAddress else { return }
-                    vDSP_vsmulD(piBase, 1, &inv, piBase, 1, speakerLength)
+                    vDSP_vsmulD(piBase, 1, &inv, piBase, 1, activeSpeakerLength)
                 }
             } else {
-                var uniform = 1.0 / Double(speakerCount)
+                var uniform = 1.0 / Double(activeSpeakerCount)
                 pi.withUnsafeMutableBufferPointer { piPtr in
                     guard let piBase = piPtr.baseAddress else { return }
-                    vDSP_vfillD(&uniform, piBase, 1, speakerLength)
+                    vDSP_vfillD(&uniform, piBase, 1, activeSpeakerLength)
                 }
             }
 
@@ -636,21 +644,21 @@ public struct VBxClustering {
                         let invBase = invPtr.baseAddress,
                         let logBase = logPtr.baseAddress
                     else { return }
-                    logBase.update(from: invBase, count: invLCount)
-                    var count = Int32(invLCount)
+                    logBase.update(from: invBase, count: activeInvLCount)
+                    var count = Int32(activeInvLCount)
                     vvlog(logBase, logBase, &count)
-                    vDSP_sveD(logBase, 1, &sumLogInv, vDSP_Length(invLCount))
-                    vDSP_sveD(invBase, 1, &sumInv, vDSP_Length(invLCount))
+                    vDSP_sveD(logBase, 1, &sumLogInv, vDSP_Length(activeInvLCount))
+                    vDSP_sveD(invBase, 1, &sumInv, vDSP_Length(activeInvLCount))
                 }
             }
 
             alpha.withUnsafeBufferPointer { alphaPtr in
                 guard let alphaBase = alphaPtr.baseAddress else { return }
-                vDSP_svesqD(alphaBase, 1, &sumAlphaSq, vDSP_Length(alphaCount))
+                vDSP_svesqD(alphaBase, 1, &sumAlphaSq, vDSP_Length(activeAlphaCount))
             }
 
             var elbo = logLikelihood
-            elbo += Fb * 0.5 * (sumLogInv - sumInv - sumAlphaSq + Double(invLCount))
+            elbo += Fb * 0.5 * (sumLogInv - sumInv - sumAlphaSq + Double(activeInvLCount))
 
             if iteration < elbos.count {
                 elbos[iteration] = elbo
@@ -664,9 +672,76 @@ public struct VBxClustering {
                 }
             }
             previousElbo = elbo
+
+            if iteration >= 2, iteration + 1 < maxIterations {
+                var hasDeadCluster = false
+                for s in 0..<currentSpeakerCount where pi[s] < deadClusterPiThreshold {
+                    hasDeadCluster = true
+                    break
+                }
+                if hasDeadCluster {
+                    var activeIndices: [Int] = []
+                    activeIndices.reserveCapacity(currentSpeakerCount)
+                    for s in 0..<currentSpeakerCount where pi[s] >= deadClusterPiThreshold {
+                        activeIndices.append(s)
+                    }
+                    if !activeIndices.isEmpty && activeIndices.count < currentSpeakerCount {
+                        let newSpeakerCount = activeIndices.count
+                        let oldSpeakerCount = currentSpeakerCount
+                        gamma.withUnsafeMutableBufferPointer { gammaPtr in
+                            guard let base = gammaPtr.baseAddress else { return }
+                            for t in 0..<frameCount {
+                                let srcRow = base.advanced(by: t * oldSpeakerCount)
+                                let dstRow = base.advanced(by: t * newSpeakerCount)
+                                for newIdx in 0..<newSpeakerCount {
+                                    dstRow[newIdx] = srcRow[activeIndices[newIdx]]
+                                }
+                            }
+                        }
+                        for newIdx in 0..<newSpeakerCount {
+                            let oldIdx = activeIndices[newIdx]
+                            pi[newIdx] = pi[oldIdx]
+                            logPi[newIdx] = logPi[oldIdx]
+                            gammaSum[newIdx] = gammaSum[oldIdx]
+                            activeToOriginal[newIdx] = activeToOriginal[oldIdx]
+                        }
+                        currentSpeakerCount = newSpeakerCount
+                        currentSpeakerCountBlas = try makeBlasIndex(
+                            newSpeakerCount,
+                            label: "VBx active speaker count"
+                        )
+                        currentSpeakerLength = vDSP_Length(newSpeakerCount)
+                    }
+                }
+            }
         }
 
-        return (gamma, pi, Array(elbos.prefix(iterations)))
+        if currentSpeakerCount == speakerCount {
+            return (gamma, pi, Array(elbos.prefix(iterations)))
+        }
+
+        var fullGamma = [Double](repeating: 0.0, count: frameCount * speakerCount)
+        var fullPi = [Double](repeating: 0.0, count: speakerCount)
+        for activeIdx in 0..<currentSpeakerCount {
+            fullPi[activeToOriginal[activeIdx]] = pi[activeIdx]
+        }
+        gamma.withUnsafeBufferPointer { srcPtr in
+            fullGamma.withUnsafeMutableBufferPointer { dstPtr in
+                guard
+                    let srcBase = srcPtr.baseAddress,
+                    let dstBase = dstPtr.baseAddress
+                else { return }
+                for t in 0..<frameCount {
+                    let srcRow = srcBase.advanced(by: t * currentSpeakerCount)
+                    let dstRow = dstBase.advanced(by: t * speakerCount)
+                    for activeIdx in 0..<currentSpeakerCount {
+                        dstRow[activeToOriginal[activeIdx]] = srcRow[activeIdx]
+                    }
+                }
+            }
+        }
+
+        return (fullGamma, fullPi, Array(elbos.prefix(iterations)))
     }
 
     private struct VBxRowUpdateBuffers: @unchecked Sendable {

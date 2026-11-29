@@ -42,6 +42,7 @@ public struct OfflineDiarizerConfig: Sendable {
         public var stepRatio: Double
         public var speechOnsetThreshold: Float
         public var speechOffsetThreshold: Float
+        public var batchSize: Int
 
         public static let community = Segmentation(
             windowDurationSeconds: 10.0,
@@ -51,7 +52,8 @@ public struct OfflineDiarizerConfig: Sendable {
             // This with 1.0 min speech duration gives us ~1.4% worse DER but 2x the speed.
             stepRatio: 0.2,
             speechOnsetThreshold: 0.5,
-            speechOffsetThreshold: 0.5
+            speechOffsetThreshold: 0.5,
+            batchSize: 8
         )
 
         public init(
@@ -61,7 +63,8 @@ public struct OfflineDiarizerConfig: Sendable {
             minDurationOff: Double,
             stepRatio: Double,
             speechOnsetThreshold: Float,
-            speechOffsetThreshold: Float
+            speechOffsetThreshold: Float,
+            batchSize: Int = 8
         ) {
             self.windowDurationSeconds = windowDurationSeconds
             self.sampleRate = sampleRate
@@ -70,6 +73,7 @@ public struct OfflineDiarizerConfig: Sendable {
             self.stepRatio = stepRatio
             self.speechOnsetThreshold = speechOnsetThreshold
             self.speechOffsetThreshold = speechOffsetThreshold
+            self.batchSize = batchSize
         }
     }
 
@@ -297,6 +301,7 @@ public struct OfflineDiarizerConfig: Sendable {
         windowDuration: Double = Segmentation.community.windowDurationSeconds,
         sampleRate: Int = Segmentation.community.sampleRate,
         segmentationStepRatio: Double = Segmentation.community.stepRatio,
+        segmentationBatchSize: Int = Segmentation.community.batchSize,
         embeddingBatchSize: Int = Embedding.community.batchSize,
         embeddingExcludeOverlap: Bool = Embedding.community.excludeOverlap,
         embeddingSkipStrategy: EmbeddingSkipStrategy = Embedding.community.skipStrategy,
@@ -319,7 +324,8 @@ public struct OfflineDiarizerConfig: Sendable {
                 minDurationOff: segmentationMinDurationOff,
                 stepRatio: segmentationStepRatio,
                 speechOnsetThreshold: speechOnsetThreshold,
-                speechOffsetThreshold: speechOffsetThreshold
+                speechOffsetThreshold: speechOffsetThreshold,
+                batchSize: segmentationBatchSize
             ),
             embedding: Embedding(
                 batchSize: embeddingBatchSize,
@@ -382,6 +388,12 @@ public struct OfflineDiarizerConfig: Sendable {
         guard segmentation.stepRatio > 0, segmentation.stepRatio <= 1 else {
             throw OfflineDiarizationError.invalidConfiguration(
                 "segmentation.stepRatio must be within (0, 1], got \(segmentation.stepRatio)"
+            )
+        }
+
+        guard segmentation.batchSize > 0 && segmentation.batchSize <= 32 else {
+            throw OfflineDiarizationError.invalidBatchSize(
+                "Segmentation batchSize must be in 1...32, got \(segmentation.batchSize)"
             )
         }
 
@@ -546,6 +558,11 @@ public struct OfflineDiarizerConfig: Sendable {
     public var segmentationStepRatio: Double {
         get { segmentation.stepRatio }
         set { segmentation.stepRatio = newValue }
+    }
+
+    public var segmentationBatchSize: Int {
+        get { segmentation.batchSize }
+        set { segmentation.batchSize = newValue }
     }
 
     public static var `default`: OfflineDiarizerConfig {
