@@ -584,7 +584,12 @@ struct SegmentationLogits: Sendable {
 public struct SegmentationOutput: Sendable {
     public let logProbs: [[[Float]]]
     /// Soft speaker activity weights per chunk/frame/speaker (0.0...1.0 values).
+    /// Empty by default unless `retainNestedSpeakerWeights` is enabled; prefer `speakerWeightsFlat`
+    /// and `speakerWeightsSlice(chunk:)` / `speakerWeight(chunk:frame:speaker:)`.
     public let speakerWeights: [[[Float]]]
+    /// Flat row-major soft speaker activity weights (`[numChunks * numFrames * numSpeakers]`,
+    /// index `(chunk * numFrames + frame) * numSpeakers + speaker`).
+    public let speakerWeightsFlat: [Float]
     public let numChunks: Int
     public let numFrames: Int
     public let numSpeakers: Int
@@ -594,20 +599,45 @@ public struct SegmentationOutput: Sendable {
     public let logProbsArgmax: [Int32]
     /// Number of powerset classes per frame in `logProbs` (`0` when empty).
     public let logProbsClasses: Int
+    /// Number of segmentation frames whose raw logits contained NaN or produced a non-finite softmax sum.
+    public let nonFiniteFrameCount: Int
 
     public init(
         logProbs: [[[Float]]],
         speakerWeights: [[[Float]]] = [],
+        speakerWeightsFlat: [Float] = [],
         numChunks: Int,
         numFrames: Int,
         numSpeakers: Int,
         chunkOffsets: [Double] = [],
         frameDuration: Double = 0,
         logProbsArgmax: [Int32] = [],
-        logProbsClasses: Int = 0
+        logProbsClasses: Int = 0,
+        nonFiniteFrameCount: Int = 0
     ) {
         self.logProbs = logProbs
         self.speakerWeights = speakerWeights
+        if !speakerWeightsFlat.isEmpty {
+            self.speakerWeightsFlat = speakerWeightsFlat
+        } else if !speakerWeights.isEmpty, numFrames > 0, numSpeakers > 0 {
+            let chunkStride = numFrames * numSpeakers
+            var flat = [Float](repeating: 0, count: speakerWeights.count * chunkStride)
+            for (chunkIndex, chunk) in speakerWeights.enumerated() {
+                let chunkBase = chunkIndex * chunkStride
+                let frameLimit = min(chunk.count, numFrames)
+                for frameIndex in 0..<frameLimit {
+                    let frame = chunk[frameIndex]
+                    let frameBase = chunkBase + frameIndex * numSpeakers
+                    let speakerLimit = min(frame.count, numSpeakers)
+                    for speakerIndex in 0..<speakerLimit {
+                        flat[frameBase + speakerIndex] = frame[speakerIndex]
+                    }
+                }
+            }
+            self.speakerWeightsFlat = flat
+        } else {
+            self.speakerWeightsFlat = []
+        }
         self.numChunks = numChunks
         self.numFrames = numFrames
         self.numSpeakers = numSpeakers
@@ -615,6 +645,48 @@ public struct SegmentationOutput: Sendable {
         self.frameDuration = frameDuration
         self.logProbsArgmax = logProbsArgmax
         self.logProbsClasses = logProbsClasses
+        self.nonFiniteFrameCount = nonFiniteFrameCount
+    }
+
+    /// Whether speaker activity weights are available in either flat or legacy nested storage.
+    public var hasSpeakerWeights: Bool {
+        !speakerWeightsFlat.isEmpty || !speakerWeights.isEmpty
+    }
+
+    /// Number of complete speaker-weight chunks available in `speakerWeightsFlat`.
+    public var effectiveSpeakerWeightChunkCount: Int {
+        guard numChunks > 0, numFrames > 0, numSpeakers > 0 else { return 0 }
+        let (chunkStride, overflow) = numFrames.multipliedReportingOverflow(by: numSpeakers)
+        guard !overflow, chunkStride > 0, !speakerWeightsFlat.isEmpty else { return 0 }
+        return min(numChunks, speakerWeightsFlat.count / chunkStride)
+    }
+
+    /// Zero-copy row-major slice of `numFrames * numSpeakers` floats for `chunk` from `speakerWeightsFlat`,
+    /// or an empty slice if `chunk` or the buffer dimensions are out of bounds.
+    public func speakerWeightsSlice(chunk: Int) -> ArraySlice<Float> {
+        guard chunk >= 0, chunk < numChunks, numFrames > 0, numSpeakers > 0 else { return [] }
+        let (chunkStride, overflow) = numFrames.multipliedReportingOverflow(by: numSpeakers)
+        guard !overflow, chunkStride > 0, chunk < speakerWeightsFlat.count / chunkStride else { return [] }
+        let start = chunk * chunkStride
+        return speakerWeightsFlat[start..<(start + chunkStride)]
+    }
+
+    /// Soft speaker activity weight for `(chunk, frame, speaker)` from `speakerWeightsFlat`,
+    /// or `0` if out of bounds.
+    public func speakerWeight(chunk: Int, frame: Int, speaker: Int) -> Float {
+        guard chunk >= 0, chunk < numChunks,
+            frame >= 0, frame < numFrames,
+            speaker >= 0, speaker < numSpeakers
+        else {
+            return 0
+        }
+        let (chunkStride, strideOverflow) = numFrames.multipliedReportingOverflow(by: numSpeakers)
+        guard !strideOverflow else { return 0 }
+        let (chunkBase, chunkOverflow) = chunk.multipliedReportingOverflow(by: chunkStride)
+        guard !chunkOverflow else { return 0 }
+        let (index, indexOverflow) = chunkBase.addingReportingOverflow(frame * numSpeakers + speaker)
+        guard !indexOverflow, index < speakerWeightsFlat.count else { return 0 }
+        return speakerWeightsFlat[index]
     }
 }
 
@@ -626,6 +698,10 @@ public struct SegmentationChunk: Sendable {
     public let frameDuration: Double
     public let logProbs: [[Float]]
     public let speakerWeights: [[Float]]
+    /// Flat row-major soft speaker activity weights (`[numFrames * numSpeakers]`, index `frame * numSpeakers + speaker`).
+    public let speakerWeightsFlat: [Float]
+    public let numFrames: Int
+    public let numSpeakers: Int
 
     public init(
         chunkIndex: Int,
@@ -639,6 +715,44 @@ public struct SegmentationChunk: Sendable {
         self.frameDuration = frameDuration
         self.logProbs = logProbs
         self.speakerWeights = speakerWeights
+        let frames = speakerWeights.count
+        let speakers = speakerWeights.first?.count ?? 0
+        self.numFrames = frames
+        self.numSpeakers = speakers
+        if frames > 0, speakers > 0 {
+            var flat = [Float](repeating: 0, count: frames * speakers)
+            for frameIndex in 0..<frames {
+                let row = speakerWeights[frameIndex]
+                let frameBase = frameIndex * speakers
+                let limit = min(row.count, speakers)
+                for speakerIndex in 0..<limit {
+                    flat[frameBase + speakerIndex] = row[speakerIndex]
+                }
+            }
+            self.speakerWeightsFlat = flat
+        } else {
+            self.speakerWeightsFlat = []
+        }
+    }
+
+    public init(
+        chunkIndex: Int,
+        chunkOffsetSeconds: Double,
+        frameDuration: Double,
+        logProbs: [[Float]] = [],
+        speakerWeightsFlat: [Float],
+        numFrames: Int,
+        numSpeakers: Int,
+        speakerWeights: [[Float]] = []
+    ) {
+        self.chunkIndex = chunkIndex
+        self.chunkOffsetSeconds = chunkOffsetSeconds
+        self.frameDuration = frameDuration
+        self.logProbs = logProbs
+        self.speakerWeights = speakerWeights
+        self.speakerWeightsFlat = speakerWeightsFlat
+        self.numFrames = numFrames
+        self.numSpeakers = numSpeakers
     }
 }
 

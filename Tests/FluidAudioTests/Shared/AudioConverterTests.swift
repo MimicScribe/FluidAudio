@@ -1034,7 +1034,8 @@ final class AudioConverterTests: XCTestCase {
         let expected = try monolithicConvertWav(url)
         let streamed = try audioConverter.resampleAudioFile(url)
 
-        assertBitIdentical(streamed, expected, "44.1 kHz stereo streamed resample must match monolithic AVAudioConverter")
+        assertBitIdentical(
+            streamed, expected, "44.1 kHz stereo streamed resample must match monolithic AVAudioConverter")
     }
 
     func testResampleLargeFloatArrayChunkedParity() async throws {
@@ -1156,6 +1157,273 @@ final class AudioConverterTests: XCTestCase {
                 outcome.identical,
                 "Concurrent case \(outcome.caseIndex) iter \(outcome.iteration): output diverged from monolithic reference"
             )
+        }
+    }
+
+    // MARK: - ChannelLayout Pooling & Multichannel Streaming Parity
+
+    func testConverterPoolRequiresChannelLayoutMatchForMultichannelAndSharesStereo() throws {
+        let mono16 = try XCTUnwrap(
+            AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: 16_000,
+                channels: 1,
+                interleaved: false
+            )
+        )
+
+        // Stereo (<= 2 channels): nil layout and explicit Stereo layout MUST match and share a pooled converter.
+        let stereoPlain = try XCTUnwrap(
+            AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: 48_000,
+                channels: 2,
+                interleaved: false
+            )
+        )
+        let stereoLayout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_Stereo))
+        let stereoExplicit = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            interleaved: false,
+            channelLayout: stereoLayout
+        )
+        XCTAssertTrue(AudioConverter.formatsMatchForPooling(stereoPlain, stereoExplicit))
+        XCTAssertEqual(
+            AudioConverter.FormatDescriptor(stereoPlain),
+            AudioConverter.FormatDescriptor(stereoExplicit)
+        )
+
+        let pool = AudioConverter.ConverterPool()
+        let firstStereo = try pool.checkout(from: stereoPlain, to: mono16) { _ in }
+        pool.returnConverter(firstStereo, from: stereoPlain, to: mono16)
+        let secondStereo = try pool.checkout(from: stereoExplicit, to: mono16) { _ in }
+        XCTAssertTrue(
+            firstStereo === secondStereo,
+            "Stereo formats (channelCount <= 2) should share a pooled converter regardless of nil vs explicit layout"
+        )
+        pool.returnConverter(secondStereo, from: stereoExplicit, to: mono16)
+
+        // Multichannel (> 2 channels): distinct channel layouts MUST NOT match or share a pooled converter.
+        let quadLayout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_Quadraphonic))
+        let mpeg40Layout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_MPEG_4_0_A))
+        let quadFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            interleaved: false,
+            channelLayout: quadLayout
+        )
+        let mpeg40Format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            interleaved: false,
+            channelLayout: mpeg40Layout
+        )
+        let quadFormatCopy = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            interleaved: false,
+            channelLayout: try XCTUnwrap(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_Quadraphonic))
+        )
+
+        XCTAssertFalse(AudioConverter.formatsMatchForPooling(quadFormat, mpeg40Format))
+        XCTAssertNotEqual(
+            AudioConverter.FormatDescriptor(quadFormat),
+            AudioConverter.FormatDescriptor(mpeg40Format)
+        )
+        XCTAssertTrue(AudioConverter.formatsMatchForPooling(quadFormat, quadFormatCopy))
+        XCTAssertEqual(
+            AudioConverter.FormatDescriptor(quadFormat),
+            AudioConverter.FormatDescriptor(quadFormatCopy)
+        )
+
+        // Multichannel output format pair to test ConverterPool isolation directly.
+        let quadOut = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            interleaved: false,
+            channelLayout: quadLayout
+        )
+        let mpeg40Out = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            interleaved: false,
+            channelLayout: mpeg40Layout
+        )
+        let quadConverter = try pool.checkout(from: quadFormat, to: quadOut) { _ in }
+        pool.returnConverter(quadConverter, from: quadFormat, to: quadOut)
+
+        let mpeg40Converter = try pool.checkout(from: mpeg40Format, to: mpeg40Out) { _ in }
+        XCTAssertFalse(
+            quadConverter === mpeg40Converter,
+            "Distinct multichannel layouts must never share a pooled AVAudioConverter"
+        )
+        let quadReused = try pool.checkout(from: quadFormatCopy, to: quadOut) { _ in }
+        XCTAssertTrue(
+            quadConverter === quadReused,
+            "Identical multichannel layouts should reuse their matching pooled converter"
+        )
+    }
+
+    private func writeMultiChannelTransientWav(
+        sampleRate: Double,
+        channels: AVAudioChannelCount,
+        layoutTag: AudioChannelLayoutTag,
+        frameCount: Int,
+        seed initialSeed: UInt64
+    ) throws -> URL {
+        let layout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: layoutTag))
+        let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            interleaved: false,
+            channelLayout: layout
+        )
+        guard
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)),
+            let channelData = buffer.floatChannelData
+        else {
+            throw AudioConverterError.failedToCreateBuffer
+        }
+        buffer.frameLength = AVAudioFrameCount(frameCount)
+
+        var seed = initialSeed
+        func nextNoise() -> Float {
+            seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Float(Double(seed >> 40) / Double(1 << 24) * 2.0 - 1.0)
+        }
+
+        for frame in 0..<frameCount {
+            let t = Double(frame) / sampleRate
+            for ch in 0..<Int(channels) {
+                let freq = 200.0 + Double(ch) * 410.0
+                let sample = Float(0.3 * sin(2.0 * .pi * freq * t)) + 0.2 * nextNoise()
+                channelData[ch][frame] = max(-1.0, min(1.0, sample))
+            }
+        }
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("audio-converter-multich-\(channels)ch-\(UUID().uuidString).wav")
+        let file = try AVAudioFile(forWriting: url, settings: format.settings)
+        try file.write(from: buffer)
+        return url
+    }
+
+    private func singleConverterMultiChannelReference(
+        _ url: URL,
+        targetSampleRate: Double = 16_000
+    ) throws -> [Float] {
+        let file = try AVAudioFile(forReading: url)
+        let format = file.processingFormat
+        let totalFrames = AVAudioFrameCount(file.length)
+        guard
+            let wholeBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: totalFrames),
+            let chunk = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096)
+        else {
+            throw AudioConverterError.failedToCreateBuffer
+        }
+        var offset: AVAudioFrameCount = 0
+        while file.framePosition < file.length {
+            let remaining = AVAudioFrameCount(min(Int64(chunk.frameCapacity), file.length - file.framePosition))
+            chunk.frameLength = 0
+            try file.read(into: chunk, frameCount: remaining)
+            if chunk.frameLength == 0 { break }
+            if let src = chunk.floatChannelData, let dst = wholeBuffer.floatChannelData {
+                for ch in 0..<Int(format.channelCount) {
+                    dst[ch].advanced(by: Int(offset)).update(from: src[ch], count: Int(chunk.frameLength))
+                }
+            }
+            offset += chunk.frameLength
+        }
+        wholeBuffer.frameLength = offset
+
+        guard format.channelCount > 2 else {
+            return try monolithicConvertBuffer(wholeBuffer, targetSampleRate: targetSampleRate)
+        }
+
+        // Mix >2 channels to mono using the exact same per-frame averaging as AudioConverter.mixChannelsToMono.
+        let monoInputFormat = try XCTUnwrap(
+            AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: format.sampleRate,
+                channels: 1,
+                interleaved: false
+            )
+        )
+        guard
+            let monoBuffer = AVAudioPCMBuffer(pcmFormat: monoInputFormat, frameCapacity: offset),
+            let srcData = wholeBuffer.floatChannelData,
+            let dstData = monoBuffer.floatChannelData
+        else {
+            throw AudioConverterError.failedToCreateBuffer
+        }
+        let channelCount = Int(format.channelCount)
+        let weight = 1.0 / Float(channelCount)
+        let dst = dstData[0]
+        for frame in 0..<Int(offset) {
+            var sum: Float = 0
+            for ch in 0..<channelCount {
+                sum += srcData[ch][frame]
+            }
+            dst[frame] = sum * weight
+        }
+        monoBuffer.frameLength = offset
+
+        return try monolithicConvertBuffer(monoBuffer, targetSampleRate: targetSampleRate)
+    }
+
+    func testPooledStreamingParityAcrossMonoStereoAndMultichannelDownmix() throws {
+        let monoURL = try writeTransientWav(
+            sampleRate: 48_000, channels: 1, frameCount: 105_113, seed: 0x1010_2020_3030_4040)
+        let stereoURL = try writeTransientWav(
+            sampleRate: 48_000, channels: 2, frameCount: 105_113, seed: 0x2020_3030_4040_5050)
+        let quad48URL = try writeMultiChannelTransientWav(
+            sampleRate: 48_000,
+            channels: 4,
+            layoutTag: kAudioChannelLayoutTag_Quadraphonic,
+            frameCount: 105_113,
+            seed: 0x3030_4040_5050_6060
+        )
+        let surround51URL = try writeMultiChannelTransientWav(
+            sampleRate: 48_000,
+            channels: 6,
+            layoutTag: kAudioChannelLayoutTag_MPEG_5_1_A,
+            frameCount: 105_113,
+            seed: 0x4040_5050_6060_7070
+        )
+        let quad16URL = try writeMultiChannelTransientWav(
+            sampleRate: 16_000,
+            channels: 4,
+            layoutTag: kAudioChannelLayoutTag_Quadraphonic,
+            frameCount: 37_617,
+            seed: 0x5050_6060_7070_8080
+        )
+        defer {
+            for url in [monoURL, stereoURL, quad48URL, surround51URL, quad16URL] {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+
+        let expectedMono = try singleConverterMultiChannelReference(monoURL)
+        let expectedStereo = try singleConverterMultiChannelReference(stereoURL)
+        let expectedQuad48 = try singleConverterMultiChannelReference(quad48URL)
+        let expected51 = try singleConverterMultiChannelReference(surround51URL)
+        let expectedQuad16 = try singleConverterMultiChannelReference(quad16URL)
+
+        // Run two full alternating passes on ONE shared AudioConverter to exercise converter pool reuse.
+        let pooled = AudioConverter()
+        for pass in 1...2 {
+            let actualMono = try pooled.resampleAudioFile(monoURL)
+            let actualStereo = try pooled.resampleAudioFile(stereoURL)
+            let actualQuad48 = try pooled.resampleAudioFile(quad48URL)
+            let actual51 = try pooled.resampleAudioFile(surround51URL)
+            let actualQuad16 = try pooled.resampleAudioFile(quad16URL)
+
+            assertBitIdentical(actualMono, expectedMono, "pass \(pass) 48kHz mono pooled streaming parity")
+            assertBitIdentical(actualStereo, expectedStereo, "pass \(pass) 48kHz stereo pooled streaming parity")
+            assertBitIdentical(actualQuad48, expectedQuad48, "pass \(pass) 48kHz 4ch quad pooled streaming parity")
+            assertBitIdentical(actual51, expected51, "pass \(pass) 48kHz 6ch 5.1 pooled streaming parity")
+            assertBitIdentical(actualQuad16, expectedQuad16, "pass \(pass) 16kHz 4ch quad downmix parity")
         }
     }
 }

@@ -12,6 +12,37 @@ enum FileDownloader {
     /// whole download trail; renaming it is a separate, opt-in decision.
     private static let logger = AppLogger(category: "DownloadUtils")
 
+    /// Reference-counted set of standardized `.partial` file URLs currently owned
+    /// by an in-flight download in this process so orphan sweeps never delete an
+    /// active staging file.
+    private static let activePartials = OSAllocatedUnfairLock<[URL: Int]>(initialState: [:])
+
+    static func activePartialDownloadURLs() -> Set<URL> {
+        activePartials.withLock { Set($0.keys) }
+    }
+
+    static func isPartialDownloadActive(_ partialURL: URL) -> Bool {
+        let key = partialURL.standardizedFileURL
+        return activePartials.withLock { ($0[key] ?? 0) > 0 }
+    }
+
+    private static func registerActivePartial(_ partialURL: URL) {
+        let key = partialURL.standardizedFileURL
+        activePartials.withLock { $0[key, default: 0] += 1 }
+    }
+
+    private static func unregisterActivePartial(_ partialURL: URL) {
+        let key = partialURL.standardizedFileURL
+        activePartials.withLock { counts in
+            guard let count = counts[key] else { return }
+            if count <= 1 {
+                counts.removeValue(forKey: key)
+            } else {
+                counts[key] = count - 1
+            }
+        }
+    }
+
     /// What `ensure(file:from:at:)` did for a file.
     enum Outcome {
         /// Destination already existed; nothing fetched.
@@ -46,8 +77,11 @@ enum FileDownloader {
         if FileManager.default.fileExists(atPath: destination.path) {
             if file.size <= 0 || fileSize(at: destination) > 0 {
                 // Clean any leftover sibling .partial/.etag from an interrupted
-                // duplicate or raced download so it cannot brick layout validation.
-                clearPartialDownload(partialURL)
+                // duplicate or raced download so it cannot brick layout validation,
+                // unless another in-flight task owns that partial file right now.
+                if !isPartialDownloadActive(partialURL) {
+                    clearPartialDownload(partialURL)
+                }
                 return .alreadyPresent
             }
             logger.warning(
@@ -75,6 +109,9 @@ enum FileDownloader {
             file.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? file.path
         let fileURL = try ModelRegistry.resolveModel(repoRemotePath, encodedPath)
         let request = HFClient.authorizedRequest(url: fileURL, timeout: config.timeout)
+
+        registerActivePartial(partialURL)
+        defer { unregisterActivePartial(partialURL) }
 
         let tempURL = try await download(
             request: request,
@@ -316,6 +353,9 @@ enum FileDownloader {
             .appendingPathExtension("partial")
         let partialURL = partialFileURL ?? defaultPartialURL
         let validatorURL = resumeValidatorURL(for: partialURL)
+
+        registerActivePartial(partialURL)
+        defer { unregisterActivePartial(partialURL) }
 
         return try await RetryPolicy.withRetry(
             label: path, maxAttempts: maxAttempts, minBackoff: minBackoff, logger: logger

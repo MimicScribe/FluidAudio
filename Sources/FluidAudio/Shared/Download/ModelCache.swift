@@ -81,8 +81,20 @@ enum ModelCache {
 
     /// Validate the on-disk shape of a compiled CoreML model before loading:
     /// it must be a directory containing a non-empty `coremldata.bin` and no
-    /// leftover `*.partial` download staging files.
-    static func validateCompiledModelLayout(at modelPath: URL, name: String) throws {
+    /// stale unowned `*.partial` download staging files.
+    ///
+    /// Staging files owned by an in-flight download (`activePartialURLs`) or
+    /// modified more recently than `minPartialAgeSeconds` (default 600s,
+    /// matching `sweepPartialDownloads`) are tolerated so concurrent downloads
+    /// or freshly preserved orphan `.partial` files do not fail layout
+    /// validation and trigger a destructive cache purge + full re-download.
+    static func validateCompiledModelLayout(
+        at modelPath: URL,
+        name: String,
+        minPartialAgeSeconds: TimeInterval = defaultOrphanPartialMinAge,
+        now: Date = Date(),
+        activePartialURLs: Set<URL>? = nil
+    ) throws {
         guard FileManager.default.fileExists(atPath: modelPath.path) else {
             throw CocoaError(
                 .fileNoSuchFile,
@@ -129,7 +141,12 @@ enum ModelCache {
                 ])
         }
 
-        if containsPartialDownload(at: modelPath) {
+        if containsStalePartialDownload(
+            at: modelPath,
+            minAgeSeconds: minPartialAgeSeconds,
+            now: now,
+            activePartialURLs: activePartialURLs
+        ) {
             logger.error("Incomplete download (.partial file present) in \(name)")
             throw CocoaError(
                 .fileReadCorruptFile,
@@ -144,8 +161,8 @@ enum ModelCache {
     /// The subset of `requiredFiles` that is missing or not load-ready under
     /// `repoPath`, sorted for stable error reporting. Compiled bundles
     /// (`.mlmodelc`) must pass `validateCompiledModelLayout` (which checks
-    /// directory shape, non-empty `coremldata.bin`, and absence of `*.partial`
-    /// download staging files); plain files must exist.
+    /// directory shape and non-empty `coremldata.bin`) and have no `*.partial`
+    /// download staging files; plain files must exist.
     ///
     /// This is the cache-validity check behind `ModelHub.loadModels` and
     /// `ModelHub.loadWithRecovery`.
@@ -161,6 +178,7 @@ enum ModelCache {
             let path = repoPath.appendingPathComponent(file)
             if file.hasSuffix(".mlmodelc") {
                 return (try? validateCompiledModelLayout(at: path, name: file)) == nil
+                    || containsPartialDownload(at: path)
             }
             var isDirectory: ObjCBool = false
             guard fm.fileExists(atPath: path.path, isDirectory: &isDirectory) else {
@@ -192,6 +210,34 @@ enum ModelCache {
         return false
     }
 
+    /// `true` when any stale, unowned `*.partial` staging file (matching the
+    /// age and active-owner rules of `sweepPartialDownloads`) remains under `url`.
+    static func containsStalePartialDownload(
+        at url: URL,
+        minAgeSeconds: TimeInterval = defaultOrphanPartialMinAge,
+        now: Date = Date(),
+        activePartialURLs: Set<URL>? = nil
+    ) -> Bool {
+        guard
+            let enumerator = FileManager.default.enumerator(
+                at: url, includingPropertiesForKeys: nil)
+        else { return false }
+        let activeSet: Set<URL> =
+            if let activePartialURLs {
+                Set(activePartialURLs.map(\.standardizedFileURL))
+            } else {
+                FileDownloader.activePartialDownloadURLs()
+            }
+        for case let item as URL in enumerator where item.pathExtension == "partial" {
+            if isStagingFileEligibleForSweep(
+                item, activeSet: activeSet, minAgeSeconds: minAgeSeconds, now: now)
+            {
+                return true
+            }
+        }
+        return false
+    }
+
     /// `true` when any required file or bundle under `repoPath` has an
     /// in-progress `*.partial` staging file. Unrelated optional bundles or
     /// sibling variants outside `requiredFiles` are ignored so their partial
@@ -215,34 +261,129 @@ enum ModelCache {
         return false
     }
 
-    /// Remove any orphan `*.partial` and `*.etag` download staging files under
+    /// Default minimum modification age (seconds) before an orphan staging file
+    /// is eligible for deletion. Protects concurrent processes actively writing
+    /// `.partial` / `.etag` files in a shared model cache.
+    static let defaultOrphanPartialMinAge: TimeInterval = 600
+
+    /// Remove any stale orphan `*.partial` and `*.etag` download staging files under
     /// `url` (for a directory bundle) or alongside `url` (for a plain file),
     /// e.g. leftovers from files renamed or removed upstream after a successful
     /// download pass.
-    static func sweepPartialDownloads(at url: URL) {
+    ///
+    /// Files owned by an in-flight download (`activePartialURLs`) or modified more
+    /// recently than `minAgeSeconds` (default 600s / 10 min) are preserved so
+    /// concurrent processes or in-flight tasks never lose active staging files.
+    static func sweepPartialDownloads(
+        at url: URL,
+        minAgeSeconds: TimeInterval = defaultOrphanPartialMinAge,
+        now: Date = Date(),
+        activePartialURLs: Set<URL>? = nil,
+        shouldSkipPath: ((URL) -> Bool)? = nil
+    ) {
         let fm = FileManager.default
         var isDirectory: ObjCBool = false
         guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return }
 
+        let activeSet: Set<URL> =
+            if let activePartialURLs {
+                Set(activePartialURLs.map(\.standardizedFileURL))
+            } else {
+                FileDownloader.activePartialDownloadURLs()
+            }
+
         if !isDirectory.boolValue {
             let partial = url.appendingPathExtension("partial")
-            try? fm.removeItem(at: partial)
-            try? fm.removeItem(at: FileDownloader.resumeValidatorURL(for: partial))
+            let validator = FileDownloader.resumeValidatorURL(for: partial)
+            let removePartial =
+                fm.fileExists(atPath: partial.path)
+                && shouldSkipPath?(partial) != true
+                && isStagingFileEligibleForSweep(
+                    partial, activeSet: activeSet, minAgeSeconds: minAgeSeconds, now: now)
+            let removeValidator =
+                fm.fileExists(atPath: validator.path)
+                && shouldSkipPath?(validator) != true
+                && isStagingFileEligibleForSweep(
+                    validator, activeSet: activeSet, minAgeSeconds: minAgeSeconds, now: now)
+            if removePartial {
+                logger.warning("Removing orphan staging file: \(partial.path)")
+                try? fm.removeItem(at: partial)
+            }
+            if removeValidator {
+                logger.warning("Removing orphan staging file: \(validator.path)")
+                try? fm.removeItem(at: validator)
+            }
             return
         }
 
         guard let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: nil) else {
             return
         }
-        var stale: [URL] = []
-        for case let item as URL in enumerator
-        where item.pathExtension == "partial" || item.pathExtension == "etag" {
-            stale.append(item)
+        var candidates: [URL] = []
+        for case let item as URL in enumerator {
+            if shouldSkipPath?(item) == true {
+                var itemIsDir: ObjCBool = false
+                if fm.fileExists(atPath: item.path, isDirectory: &itemIsDir), itemIsDir.boolValue {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            if item.pathExtension == "partial" || item.pathExtension == "etag" {
+                candidates.append(item)
+            }
+        }
+        // Evaluate eligibility before deleting any item so `.etag` checks still see
+        // an active or fresh sibling `.partial` file.
+        let stale = candidates.filter {
+            isStagingFileEligibleForSweep(
+                $0, activeSet: activeSet, minAgeSeconds: minAgeSeconds, now: now)
         }
         for item in stale {
             logger.warning("Removing orphan staging file: \(item.path)")
             try? fm.removeItem(at: item)
         }
+    }
+
+    private static func isStagingFileEligibleForSweep(
+        _ item: URL,
+        activeSet: Set<URL>,
+        minAgeSeconds: TimeInterval,
+        now: Date
+    ) -> Bool {
+        let standardized = item.standardizedFileURL
+        if activeSet.contains(standardized) {
+            return false
+        }
+        if item.pathExtension == "etag" {
+            let pairedPartial = item.deletingPathExtension().standardizedFileURL
+            if activeSet.contains(pairedPartial) {
+                return false
+            }
+            if minAgeSeconds > 0,
+                FileManager.default.fileExists(atPath: pairedPartial.path),
+                !isOlderThanThreshold(pairedPartial, minAgeSeconds: minAgeSeconds, now: now)
+            {
+                return false
+            }
+        }
+        if minAgeSeconds > 0, !isOlderThanThreshold(item, minAgeSeconds: minAgeSeconds, now: now) {
+            return false
+        }
+        return true
+    }
+
+    private static func isOlderThanThreshold(
+        _ url: URL,
+        minAgeSeconds: TimeInterval,
+        now: Date
+    ) -> Bool {
+        guard
+            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+            let modified = attributes[.modificationDate] as? Date
+        else {
+            return false
+        }
+        return now.timeIntervalSince(modified) >= minAgeSeconds
     }
 
     /// Files whose on-disk size is smaller than (or missing versus) the

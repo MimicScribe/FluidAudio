@@ -13,26 +13,88 @@ import os
 /// - Pools `AVAudioConverter` instances by format pair (reset on check-in) so serial callers
 ///   reuse converters while concurrent callers never share mutable converter state.
 final public class AudioConverter: Sendable {
-    private struct FormatDescriptor: Hashable, Sendable {
+    private struct ChannelDescriptionSignature: Hashable, Sendable {
+        let label: AudioChannelLabel
+        let flagsRawValue: UInt32
+        let coord0: UInt32
+        let coord1: UInt32
+        let coord2: UInt32
+    }
+
+    private struct ChannelLayoutDescriptor: Hashable, Sendable {
+        let layoutTag: AudioChannelLayoutTag
+        let channelBitmap: UInt32
+        let descriptions: [ChannelDescriptionSignature]
+
+        init(_ channelLayout: AVAudioChannelLayout) {
+            let layoutPtr = channelLayout.layout
+            let layout = layoutPtr.pointee
+            self.layoutTag = layout.mChannelLayoutTag
+            self.channelBitmap = layout.mChannelBitmap.rawValue
+            let count = Int(layout.mNumberChannelDescriptions)
+            if layout.mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelDescriptions, count > 0 {
+                let descOffset = MemoryLayout<AudioChannelLayout>.offset(of: \.mChannelDescriptions) ?? 12
+                let descPtr = UnsafeRawPointer(layoutPtr)
+                    .advanced(by: descOffset)
+                    .assumingMemoryBound(to: AudioChannelDescription.self)
+                var items: [ChannelDescriptionSignature] = []
+                items.reserveCapacity(count)
+                for index in 0..<count {
+                    let desc = descPtr[index]
+                    items.append(
+                        ChannelDescriptionSignature(
+                            label: desc.mChannelLabel,
+                            flagsRawValue: desc.mChannelFlags.rawValue,
+                            coord0: desc.mCoordinates.0.bitPattern,
+                            coord1: desc.mCoordinates.1.bitPattern,
+                            coord2: desc.mCoordinates.2.bitPattern
+                        )
+                    )
+                }
+                self.descriptions = items
+            } else {
+                self.descriptions = []
+            }
+        }
+    }
+
+    internal struct FormatDescriptor: Hashable, Sendable {
         let sampleRate: Double
         let channelCount: AVAudioChannelCount
         let commonFormatRawValue: UInt
         let isInterleaved: Bool
+        private let channelLayout: ChannelLayoutDescriptor?
 
         init(_ format: AVAudioFormat) {
             self.sampleRate = format.sampleRate
             self.channelCount = format.channelCount
             self.commonFormatRawValue = format.commonFormat.rawValue
             self.isInterleaved = format.isInterleaved
+            if format.channelCount > 2, let layout = format.channelLayout {
+                self.channelLayout = ChannelLayoutDescriptor(layout)
+            } else {
+                self.channelLayout = nil
+            }
         }
     }
 
-    private struct ConverterKey: Hashable, Sendable {
+    internal struct ConverterKey: Hashable, Sendable {
         let input: FormatDescriptor
         let output: FormatDescriptor
     }
 
-    private final class ConverterPool: @unchecked Sendable {
+    /// Two formats match for converter pooling when sample rate, channel count,
+    /// sample format, interleaving, and — for multichannel (`> 2` channels) —
+    /// `channelLayout` are equal.
+    internal static func formatsMatchForPooling(_ lhs: AVAudioFormat, _ rhs: AVAudioFormat) -> Bool {
+        lhs.sampleRate == rhs.sampleRate
+            && lhs.channelCount == rhs.channelCount
+            && lhs.commonFormat == rhs.commonFormat
+            && lhs.isInterleaved == rhs.isInterleaved
+            && (lhs.channelCount <= 2 || lhs.channelLayout == rhs.channelLayout)
+    }
+
+    internal final class ConverterPool: @unchecked Sendable {
         private let lock = NSLock()
         private var pool: [ConverterKey: [AVAudioConverter]] = [:]
         private let maxPerKey = 8
@@ -52,9 +114,19 @@ final public class AudioConverter: Sendable {
                     output: FormatDescriptor(outputFormat)
                 )
                 lock.lock()
-                let cached = pool[key]?.popLast()
-                if pool[key]?.isEmpty == true {
-                    pool.removeValue(forKey: key)
+                var cached: AVAudioConverter?
+                if var list = pool[key] {
+                    if let matchIndex = list.lastIndex(where: { candidate in
+                        AudioConverter.formatsMatchForPooling(candidate.inputFormat, inputFormat)
+                            && AudioConverter.formatsMatchForPooling(candidate.outputFormat, outputFormat)
+                    }) {
+                        cached = list.remove(at: matchIndex)
+                    }
+                    if list.isEmpty {
+                        pool.removeValue(forKey: key)
+                    } else {
+                        pool[key] = list
+                    }
                 }
                 lock.unlock()
                 if let converter = cached {
@@ -771,10 +843,7 @@ final public class AudioConverter: Sendable {
 
     /// Check if a format already matches the target output format.
     private func isTargetFormat(_ format: AVAudioFormat) -> Bool {
-        return format.sampleRate == targetFormat.sampleRate
-            && format.channelCount == targetFormat.channelCount
-            && format.commonFormat == targetFormat.commonFormat
-            && format.isInterleaved == targetFormat.isInterleaved
+        return Self.formatsMatchForPooling(format, targetFormat)
     }
 
     /// Resample high channel count audio (>2 channels) using linear interpolation

@@ -140,7 +140,8 @@ public final class OfflineDiarizerManager {
         let prepared = try await prepare(
             audioSource: audioSource,
             audioLoadingSeconds: audioLoadingSeconds,
-            progressCallback: progressCallback
+            progressCallback: progressCallback,
+            retainNestedSpeakerWeights: false
         )
         return try cluster(prepared)
     }
@@ -186,7 +187,8 @@ public final class OfflineDiarizerManager {
     ) async throws -> (result: DiarizationResult, frameGrid: DiarizationFrameGrid) {
         let prepared = try await prepare(
             audioSource: audioSource,
-            audioLoadingSeconds: audioLoadingSeconds
+            audioLoadingSeconds: audioLoadingSeconds,
+            retainNestedSpeakerWeights: false
         )
         return try clusterCapturingFrameGrid(prepared)
     }
@@ -196,14 +198,19 @@ public final class OfflineDiarizerManager {
     /// - Parameters:
     ///   - audio: Mono audio samples at the model's target sample rate.
     ///   - progressCallback: Optional callback receiving `(chunksProcessed, totalChunks)` after each segmentation chunk.
+    ///   - retainNestedSpeakerWeights: When `true` (default), also retains the legacy nested 3D
+    ///     `SegmentationOutput.speakerWeights` array alongside `speakerWeightsFlat`. Pass `false`
+    ///     once downstream consumers read `speakerWeightsFlat` directly to reclaim ~180–300+ MB on long audio.
     public func prepare(
         audio: [Float],
-        progressCallback: (@Sendable (Int, Int) -> Void)? = nil
+        progressCallback: (@Sendable (Int, Int) -> Void)? = nil,
+        retainNestedSpeakerWeights: Bool = true
     ) async throws -> PreparedDiarization {
         try await prepare(
             audioSource: ArrayAudioSampleSource(samples: audio),
             audioLoadingSeconds: 0,
-            progressCallback: progressCallback
+            progressCallback: progressCallback,
+            retainNestedSpeakerWeights: retainNestedSpeakerWeights
         )
     }
 
@@ -211,7 +218,8 @@ public final class OfflineDiarizerManager {
     public func prepare(
         audioSource: AudioSampleSource,
         audioLoadingSeconds: TimeInterval = 0,
-        progressCallback: (@Sendable (Int, Int) -> Void)? = nil
+        progressCallback: (@Sendable (Int, Int) -> Void)? = nil,
+        retainNestedSpeakerWeights: Bool = true
     ) async throws -> PreparedDiarization {
         try await prepare(
             audioSource: audioSource,
@@ -220,7 +228,8 @@ public final class OfflineDiarizerManager {
             skipCarryIn: nil,
             captureSkipCarryAfterChunk: nil,
             maxChunks: nil,
-            warmup: true
+            warmup: true,
+            retainNestedSpeakerWeights: retainNestedSpeakerWeights
         )
     }
 
@@ -233,7 +242,8 @@ public final class OfflineDiarizerManager {
         skipCarryIn: EmbeddingSkipCarry?,
         captureSkipCarryAfterChunk: Int?,
         maxChunks: Int?,
-        warmup: Bool
+        warmup: Bool,
+        retainNestedSpeakerWeights: Bool = true
     ) async throws -> PreparedDiarization {
         try config.validate()
         if models == nil {
@@ -258,85 +268,87 @@ public final class OfflineDiarizerManager {
         let capturedModels = models
         let capturedConfig = config
 
-        let (segmentationResult, embeddingResult): (
-            (SegmentationOutput, TimeInterval),
-            (([TimedEmbedding], EmbeddingSkipCarry?), TimeInterval)
-        ) = try await withThrowingTaskGroup(of: PrepareChildResult.self) { group in
-            group.addTask(priority: .userInitiated) {
-                let processor = OfflineSegmentationProcessor()
-                let start = Date()
-                do {
-                    let segmentation = try await processor.process(
-                        audioSource: audioSource,
-                        segmentationModel: capturedModels.segmentationModel,
-                        config: capturedConfig,
-                        chunkHandler: { chunk in
-                            progressCallback?(chunk.chunkIndex + 1, totalChunks)
-                            return try await channel.send(chunk) ? .continue : .stop
-                        },
-                        maxChunks: maxChunks,
-                        warmup: warmup,
-                        retainLogProbs: false
-                    )
-                    channel.finish()
-                    return .segmentation(segmentation, Date().timeIntervalSince(start))
-                } catch {
-                    channel.finish(throwing: error)
-                    throw error
-                }
-            }
-
-            group.addTask(priority: .userInitiated) {
-                let extractor = OfflineEmbeddingExtractor(
-                    fbankModel: capturedModels.fbankModel,
-                    embeddingModel: capturedModels.embeddingModel,
-                    pldaTransform: PLDATransform(
-                        pldaRhoModel: capturedModels.pldaRhoModel,
-                        psi: capturedModels.pldaPsi
-                    ),
-                    config: capturedConfig
-                )
-                let start = Date()
-                do {
-                    let extracted = try await extractor.extractEmbeddings(
-                        audioSource: audioSource,
-                        segmentationStream: channel,
-                        carryIn: skipCarryIn,
-                        captureCarryAfterChunk: captureSkipCarryAfterChunk,
-                        warmup: warmup
-                    )
-                    return .embedding(extracted.embeddings, extracted.carryOut, Date().timeIntervalSince(start))
-                } catch {
-                    channel.finish(throwing: error)
-                    throw error
-                }
-            }
-
-            var segmentationOutput: (SegmentationOutput, TimeInterval)?
-            var embeddingOutput: (([TimedEmbedding], EmbeddingSkipCarry?), TimeInterval)?
-
-            do {
-                for try await result in group {
-                    switch result {
-                    case .segmentation(let output, let duration):
-                        segmentationOutput = (output, duration)
-                    case .embedding(let embeddings, let carryOut, let duration):
-                        embeddingOutput = ((embeddings, carryOut), duration)
+        let (segmentationResult, embeddingResult):
+            (
+                (SegmentationOutput, TimeInterval),
+                (([TimedEmbedding], EmbeddingSkipCarry?), TimeInterval)
+            ) = try await withThrowingTaskGroup(of: PrepareChildResult.self) { group in
+                group.addTask(priority: .userInitiated) {
+                    let processor = OfflineSegmentationProcessor()
+                    let start = Date()
+                    do {
+                        let segmentation = try await processor.process(
+                            audioSource: audioSource,
+                            segmentationModel: capturedModels.segmentationModel,
+                            config: capturedConfig,
+                            chunkHandler: { chunk in
+                                progressCallback?(chunk.chunkIndex + 1, totalChunks)
+                                return try await channel.send(chunk) ? .continue : .stop
+                            },
+                            maxChunks: maxChunks,
+                            warmup: warmup,
+                            retainLogProbs: false,
+                            retainNestedSpeakerWeights: retainNestedSpeakerWeights
+                        )
+                        channel.finish()
+                        return .segmentation(segmentation, Date().timeIntervalSince(start))
+                    } catch {
+                        channel.finish(throwing: error)
+                        throw error
                     }
                 }
-            } catch {
-                group.cancelAll()
-                channel.finish(throwing: error)
-                throw error
-            }
 
-            guard let segmentationOutput, let embeddingOutput else {
-                throw OfflineDiarizationError.processingFailed(
-                    "Diarization prepare task group finished without both segmentation and embedding outputs"
-                )
+                group.addTask(priority: .userInitiated) {
+                    let extractor = OfflineEmbeddingExtractor(
+                        fbankModel: capturedModels.fbankModel,
+                        embeddingModel: capturedModels.embeddingModel,
+                        pldaTransform: PLDATransform(
+                            pldaRhoModel: capturedModels.pldaRhoModel,
+                            psi: capturedModels.pldaPsi
+                        ),
+                        config: capturedConfig
+                    )
+                    let start = Date()
+                    do {
+                        let extracted = try await extractor.extractEmbeddings(
+                            audioSource: audioSource,
+                            segmentationStream: channel,
+                            carryIn: skipCarryIn,
+                            captureCarryAfterChunk: captureSkipCarryAfterChunk,
+                            warmup: warmup
+                        )
+                        return .embedding(extracted.embeddings, extracted.carryOut, Date().timeIntervalSince(start))
+                    } catch {
+                        channel.finish(throwing: error)
+                        throw error
+                    }
+                }
+
+                var segmentationOutput: (SegmentationOutput, TimeInterval)?
+                var embeddingOutput: (([TimedEmbedding], EmbeddingSkipCarry?), TimeInterval)?
+
+                do {
+                    for try await result in group {
+                        switch result {
+                        case .segmentation(let output, let duration):
+                            segmentationOutput = (output, duration)
+                        case .embedding(let embeddings, let carryOut, let duration):
+                            embeddingOutput = ((embeddings, carryOut), duration)
+                        }
+                    }
+                } catch {
+                    group.cancelAll()
+                    channel.finish(throwing: error)
+                    throw error
+                }
+
+                guard let segmentationOutput, let embeddingOutput else {
+                    throw OfflineDiarizationError.processingFailed(
+                        "Diarization prepare task group finished without both segmentation and embedding outputs"
+                    )
+                }
+                return (segmentationOutput, embeddingOutput)
             }
-            return (segmentationOutput, embeddingOutput)
-        }
 
         let (segmentation, segmentationTime) = segmentationResult
         logger.debug("Segmentation completed in \(segmentationTime)s (async)")
@@ -662,14 +674,21 @@ public final class OfflineDiarizerManager {
         }
     }
 
-    public func extractChunkEmbeddings(audio: [Float]) async throws -> PreClusteringResult {
+    public func extractChunkEmbeddings(
+        audio: [Float],
+        retainNestedSpeakerWeights: Bool = true
+    ) async throws -> PreClusteringResult {
         try await extractChunkEmbeddings(
             audioSource: ArrayAudioSampleSource(samples: audio),
-            audioLoadingSeconds: 0
+            audioLoadingSeconds: 0,
+            retainNestedSpeakerWeights: retainNestedSpeakerWeights
         )
     }
 
-    public func extractChunkEmbeddings(_ url: URL) async throws -> PreClusteringResult {
+    public func extractChunkEmbeddings(
+        _ url: URL,
+        retainNestedSpeakerWeights: Bool = true
+    ) async throws -> PreClusteringResult {
         let factory = AudioSourceFactory()
         let (source, loadDuration) = try factory.makeDiskBackedSource(
             from: url,
@@ -678,7 +697,8 @@ public final class OfflineDiarizerManager {
         defer { source.cleanup() }
         return try await extractChunkEmbeddings(
             audioSource: source,
-            audioLoadingSeconds: loadDuration
+            audioLoadingSeconds: loadDuration,
+            retainNestedSpeakerWeights: retainNestedSpeakerWeights
         )
     }
 
@@ -690,13 +710,15 @@ public final class OfflineDiarizerManager {
     /// from inside the FluidAudio module, which is exactly where this method lives.
     public func extractChunkEmbeddings(
         audioSource: AudioSampleSource,
-        audioLoadingSeconds: TimeInterval
+        audioLoadingSeconds: TimeInterval,
+        retainNestedSpeakerWeights: Bool = true
     ) async throws -> PreClusteringResult {
         try await extractChunkEmbeddings(
             audioSource: audioSource,
             audioLoadingSeconds: audioLoadingSeconds,
             skipCarryIn: nil,
-            captureSkipCarryAfterChunk: nil
+            captureSkipCarryAfterChunk: nil,
+            retainNestedSpeakerWeights: retainNestedSpeakerWeights
         )
     }
 
@@ -708,13 +730,16 @@ public final class OfflineDiarizerManager {
     /// inside its last window's read and are discarded. `warmup: false` skips
     /// the zero-input warmup inferences when the models are already warm (a
     /// live slice every few seconds); outputs do not depend on it.
+    /// `retainNestedSpeakerWeights: false` omits the legacy nested 3D
+    /// `SegmentationOutput.speakerWeights` array (keeping `speakerWeightsFlat` populated).
     public func extractChunkEmbeddings(
         audioSource: AudioSampleSource,
         audioLoadingSeconds: TimeInterval,
         skipCarryIn: EmbeddingSkipCarry?,
         captureSkipCarryAfterChunk: Int?,
         maxChunks: Int? = nil,
-        warmup: Bool = true
+        warmup: Bool = true,
+        retainNestedSpeakerWeights: Bool = true
     ) async throws -> PreClusteringResult {
         let prepared = try await prepare(
             audioSource: audioSource,
@@ -723,7 +748,8 @@ public final class OfflineDiarizerManager {
             skipCarryIn: skipCarryIn,
             captureSkipCarryAfterChunk: captureSkipCarryAfterChunk,
             maxChunks: maxChunks,
-            warmup: warmup
+            warmup: warmup,
+            retainNestedSpeakerWeights: retainNestedSpeakerWeights
         )
         let timedEmbeddings = prepared.timedEmbeddings
 

@@ -95,6 +95,9 @@ final class DownloadHardeningTests: XCTestCase {
         let bundle = try makeBundle(
             in: repoPath, name: "encoder.mlmodelc",
             coremldataBytes: Data("x".utf8), partialWeight: true)
+        let partialPath = bundle.appendingPathComponent("weights/weight.bin.partial")
+        let staleDate = Date().addingTimeInterval(-(ModelCache.defaultOrphanPartialMinAge + 120))
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: partialPath.path)
 
         XCTAssertThrowsError(
             try ModelCache.validateCompiledModelLayout(at: bundle, name: "encoder.mlmodelc")
@@ -107,12 +110,112 @@ final class DownloadHardeningTests: XCTestCase {
             ["encoder.mlmodelc"])
 
         // Once the `.partial` staging file is cleared, layout validation passes.
-        try FileManager.default.removeItem(
-            at: bundle.appendingPathComponent("weights/weight.bin.partial"))
+        try FileManager.default.removeItem(at: partialPath)
         XCTAssertNoThrow(
             try ModelCache.validateCompiledModelLayout(at: bundle, name: "encoder.mlmodelc"))
         XCTAssertTrue(
             ModelCache.isCacheComplete(at: repoPath, requiredFiles: ["encoder.mlmodelc"]))
+    }
+
+    func testValidateCompiledModelLayoutAllowsFreshAndActivePartialDownloads() async throws {
+        let baseDir = try makeTempDir("layout-fresh-active-partial")
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+        let repoPath = baseDir.appendingPathComponent(Repo.vad.folderName)
+        let modelName = ModelNames.VAD.sileroVadFile
+        let now = Date()
+
+        let coremldataBody = Data("COREMLDATA-OK".utf8)
+        let weightBody = Data("WEIGHT-COMPLETE".utf8)
+        let bundle = try makeBundle(
+            in: repoPath, name: modelName, coremldataBytes: coremldataBody, partialWeight: false)
+        let weightsDir = bundle.appendingPathComponent("weights")
+        try weightBody.write(to: weightsDir.appendingPathComponent("weight.bin"))
+
+        // 1. Fresh (< 600s) `.partial` file must NOT fail validateCompiledModelLayout.
+        let freshPartial = weightsDir.appendingPathComponent("concurrent.bin.partial")
+        try Data("in-flight-other-process".utf8).write(to: freshPartial)
+        let freshDate = now.addingTimeInterval(-30)
+        try FileManager.default.setAttributes([.modificationDate: freshDate], ofItemAtPath: freshPartial.path)
+        XCTAssertNoThrow(
+            try ModelCache.validateCompiledModelLayout(
+                at: bundle, name: modelName, minPartialAgeSeconds: 600, now: now))
+
+        // 2. Stale (>= 600s) `.partial` file actively owned by an in-flight download must NOT fail.
+        let staleDate = now.addingTimeInterval(-1200)
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: freshPartial.path)
+        XCTAssertNoThrow(
+            try ModelCache.validateCompiledModelLayout(
+                at: bundle, name: modelName, minPartialAgeSeconds: 600, now: now,
+                activePartialURLs: [freshPartial]))
+
+        // 3. Stale (>= 600s) unowned `.partial` file MUST fail validateCompiledModelLayout.
+        XCTAssertThrowsError(
+            try ModelCache.validateCompiledModelLayout(
+                at: bundle, name: modelName, minPartialAgeSeconds: 600, now: now,
+                activePartialURLs: [])
+        ) { error in
+            let cocoa = error as? CocoaError
+            XCTAssertEqual(cocoa?.code, .fileReadCorruptFile)
+        }
+
+        // 4. End-to-end ModelHub.loadWithRecovery: a fresh (< 600s) orphan `.partial`
+        // preserved by sweepPartialDownloads must NOT cause validateCompiledModelLayout
+        // to fail and trigger a destructive purge + full re-download.
+        try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: freshPartial.path)
+        let sentinel = repoPath.appendingPathComponent("sentinel.txt")
+        try Data("do-not-purge".utf8).write(to: sentinel)
+
+        let rootURL = try ModelRegistry.apiModels(Repo.vad.remotePath, "tree/main").absoluteString
+        let bundleTreeURL = try ModelRegistry.apiModels(
+            Repo.vad.remotePath, "tree/main/\(modelName)"
+        ).absoluteString
+        let weightsTreeURL = try ModelRegistry.apiModels(
+            Repo.vad.remotePath, "tree/main/\(modelName)/weights"
+        ).absoluteString
+        let coremldataURL = try ModelRegistry.resolveModel(
+            Repo.vad.remotePath, "\(modelName)/coremldata.bin"
+        ).absoluteString
+        let weightURL = try ModelRegistry.resolveModel(
+            Repo.vad.remotePath, "\(modelName)/weights/weight.bin"
+        ).absoluteString
+
+        try HardeningStubURLProtocol.setTree(url: rootURL, items: [.directory(modelName)])
+        try HardeningStubURLProtocol.setTree(
+            url: bundleTreeURL,
+            items: [
+                .file("\(modelName)/coremldata.bin", size: coremldataBody.count),
+                .directory("\(modelName)/weights"),
+            ])
+        try HardeningStubURLProtocol.setTree(
+            url: weightsTreeURL,
+            items: [.file("\(modelName)/weights/weight.bin", size: weightBody.count)])
+        HardeningStubURLProtocol.setFile(url: coremldataURL, body: coremldataBody, etag: "\"cm1\"")
+        HardeningStubURLProtocol.setFile(url: weightURL, body: weightBody, etag: "\"w1\"")
+
+        let attempts = AttemptCounter()
+        let loaded = try await ModelHub.loadWithRecovery(
+            .vad,
+            directory: baseDir,
+            requiredFiles: [modelName],
+            configuration: stubConfiguration
+        ) {
+            _ = attempts.increment()
+            try ModelCache.validateCompiledModelLayout(at: bundle, name: modelName)
+            return try Data(contentsOf: weightsDir.appendingPathComponent("weight.bin"))
+        }
+
+        XCTAssertEqual(attempts.count, 1, "fresh orphan .partial must not trigger recovery retry/purge")
+        XCTAssertEqual(loaded, weightBody)
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: sentinel.path),
+            "cache must NOT be destructively purged when a fresh .partial is present")
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: freshPartial.path),
+            "fresh .partial file must be preserved by sweepPartialDownloads")
+        let fileDownloads = HardeningStubURLProtocol.recordedRequests().filter {
+            $0.url?.absoluteString == weightURL || $0.url?.absoluteString == coremldataURL
+        }
+        XCTAssertTrue(fileDownloads.isEmpty, "must not re-download already-present files")
     }
 
     func testLoadModelsOfflineRejectsIncompleteBundleViaIncompleteFiles() async throws {
@@ -517,13 +620,19 @@ final class DownloadHardeningTests: XCTestCase {
         HardeningStubURLProtocol.setFile(url: coremldataURL, body: coremldataBody, etag: "\"cm1\"")
         HardeningStubURLProtocol.setFile(url: weightURL, body: weightBody, etag: "\"w1\"")
 
-        // Seed a bundle with an orphan .partial/.etag whose filename was removed/renamed upstream.
+        // Seed a bundle with a stale (>10m old) orphan .partial/.etag whose filename was
+        // removed/renamed upstream.
         let bundle = try makeBundle(
             in: repoPath, name: modelName, coremldataBytes: coremldataBody, partialWeight: false)
         let orphanPartial = bundle.appendingPathComponent("weights/removed_weight.bin.partial")
         let orphanValidator = FileDownloader.resumeValidatorURL(for: orphanPartial)
         try Data("orphan".utf8).write(to: orphanPartial)
         try "\"stale\"".write(to: orphanValidator, atomically: true, encoding: .utf8)
+        let staleDate = Date().addingTimeInterval(-(ModelCache.defaultOrphanPartialMinAge + 120))
+        try FileManager.default.setAttributes(
+            [.modificationDate: staleDate], ofItemAtPath: orphanPartial.path)
+        try FileManager.default.setAttributes(
+            [.modificationDate: staleDate], ofItemAtPath: orphanValidator.path)
 
         let loaded = try await ModelHub.loadWithRecovery(
             .vad,
@@ -538,10 +647,143 @@ final class DownloadHardeningTests: XCTestCase {
         XCTAssertEqual(loaded, coremldataBody)
         XCTAssertFalse(
             FileManager.default.fileExists(atPath: orphanPartial.path),
-            "orphan .partial not in manifest must be swept after download")
+            "stale orphan .partial not in manifest must be swept after download")
         XCTAssertFalse(
             FileManager.default.fileExists(atPath: orphanValidator.path),
-            "orphan .etag not in manifest must be swept after download")
+            "stale orphan .etag not in manifest must be swept after download")
+    }
+
+    func testSweepPartialDownloadsRespectsMinAgeThresholdAndActiveOwnerGuard() throws {
+        let repoPath = try makeTempDir("sweep-age-owner-guard")
+        defer { try? FileManager.default.removeItem(at: repoPath) }
+
+        let bundle = try makeBundle(in: repoPath, name: "encoder.mlmodelc")
+        let weightsDir = bundle.appendingPathComponent("weights")
+        let now = Date()
+
+        // 1. Fresh orphan (age 30s < 600s) -> must be preserved.
+        let freshPartial = weightsDir.appendingPathComponent("fresh.bin.partial")
+        let freshValidator = FileDownloader.resumeValidatorURL(for: freshPartial)
+        try Data("fresh".utf8).write(to: freshPartial)
+        try "\"f\"".write(to: freshValidator, atomically: true, encoding: .utf8)
+        let freshDate = now.addingTimeInterval(-30)
+        try FileManager.default.setAttributes([.modificationDate: freshDate], ofItemAtPath: freshPartial.path)
+        try FileManager.default.setAttributes([.modificationDate: freshDate], ofItemAtPath: freshValidator.path)
+
+        // 2. Active-owned stale orphan (age 1200s >= 600s, in activePartialURLs) -> must be preserved.
+        let ownedPartial = weightsDir.appendingPathComponent("owned.bin.partial")
+        let ownedValidator = FileDownloader.resumeValidatorURL(for: ownedPartial)
+        try Data("owned".utf8).write(to: ownedPartial)
+        try "\"o\"".write(to: ownedValidator, atomically: true, encoding: .utf8)
+        let staleDate = now.addingTimeInterval(-1200)
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: ownedPartial.path)
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: ownedValidator.path)
+
+        // 3. Fresh .partial paired with an OLD .etag (long download still streaming bytes) -> both preserved.
+        let streamingPartial = weightsDir.appendingPathComponent("streaming.bin.partial")
+        let streamingValidator = FileDownloader.resumeValidatorURL(for: streamingPartial)
+        try Data("streaming".utf8).write(to: streamingPartial)
+        try "\"s\"".write(to: streamingValidator, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: freshDate], ofItemAtPath: streamingPartial.path)
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: streamingValidator.path)
+
+        // 4. Stale unowned orphan (age 1200s >= 600s) -> must be swept.
+        let stalePartial = weightsDir.appendingPathComponent("stale.bin.partial")
+        let staleValidator = FileDownloader.resumeValidatorURL(for: stalePartial)
+        try Data("stale".utf8).write(to: stalePartial)
+        try "\"x\"".write(to: staleValidator, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: stalePartial.path)
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: staleValidator.path)
+
+        ModelCache.sweepPartialDownloads(
+            at: bundle,
+            minAgeSeconds: 600,
+            now: now,
+            activePartialURLs: [ownedPartial]
+        )
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: freshPartial.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: freshValidator.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ownedPartial.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ownedValidator.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: streamingPartial.path))
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: streamingValidator.path),
+            "old .etag paired with a fresh .partial must not be deleted")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stalePartial.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleValidator.path))
+    }
+
+    func testSubdirectoryDownloadSweepsStaleOrphanPartialAndPreservesFreshPartial() async throws {
+        let repoDir = try makeTempDir("nemotron-subdir-sweep")
+        defer { try? FileManager.default.removeItem(at: repoDir) }
+
+        let repo = Repo.nemotron3Diarization
+        let subdir = "monolithic/v2/test_bundle.mlmodelc"
+        let coremldataBody = Data("NEMOTRON-COREML".utf8)
+        let weightBody = Data("NEMOTRON-WEIGHTS".utf8)
+
+        let bundleTreeURL = try ModelRegistry.apiModels(
+            repo.remotePath, "tree/main/\(subdir)"
+        ).absoluteString
+        let weightsTreeURL = try ModelRegistry.apiModels(
+            repo.remotePath, "tree/main/\(subdir)/weights"
+        ).absoluteString
+        let coremldataURL = try ModelRegistry.resolveModel(
+            repo.remotePath, "\(subdir)/coremldata.bin"
+        ).absoluteString
+        let weightURL = try ModelRegistry.resolveModel(
+            repo.remotePath, "\(subdir)/weights/weight.bin"
+        ).absoluteString
+
+        try HardeningStubURLProtocol.setTree(
+            url: bundleTreeURL,
+            items: [
+                .file("\(subdir)/coremldata.bin", size: coremldataBody.count),
+                .directory("\(subdir)/weights"),
+            ])
+        try HardeningStubURLProtocol.setTree(
+            url: weightsTreeURL,
+            items: [.file("\(subdir)/weights/weight.bin", size: weightBody.count)])
+        HardeningStubURLProtocol.setFile(url: coremldataURL, body: coremldataBody, etag: "\"n1\"")
+        HardeningStubURLProtocol.setFile(url: weightURL, body: weightBody, etag: "\"n2\"")
+
+        let weightsDir = repoDir.appendingPathComponent("\(subdir)/weights")
+        try FileManager.default.createDirectory(at: weightsDir, withIntermediateDirectories: true)
+
+        let staleOrphan = weightsDir.appendingPathComponent("old_weight.bin.partial")
+        let staleOrphanEtag = FileDownloader.resumeValidatorURL(for: staleOrphan)
+        try Data("old".utf8).write(to: staleOrphan)
+        try "\"old\"".write(to: staleOrphanEtag, atomically: true, encoding: .utf8)
+        let staleDate = Date().addingTimeInterval(-(ModelCache.defaultOrphanPartialMinAge + 120))
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: staleOrphan.path)
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: staleOrphanEtag.path)
+
+        let freshSibling = weightsDir.appendingPathComponent("concurrent_other.bin.partial")
+        try Data("active-in-other-process".utf8).write(to: freshSibling)
+
+        try await ModelHub.download(
+            repo,
+            subdirectory: subdir,
+            to: repoDir,
+            configuration: stubConfiguration
+        )
+
+        XCTAssertEqual(
+            try Data(contentsOf: repoDir.appendingPathComponent("\(subdir)/coremldata.bin")),
+            coremldataBody)
+        XCTAssertEqual(
+            try Data(contentsOf: repoDir.appendingPathComponent("\(subdir)/weights/weight.bin")),
+            weightBody)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: staleOrphan.path),
+            "subdirectory download must sweep stale orphan .partial files")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: staleOrphanEtag.path),
+            "subdirectory download must sweep stale orphan .etag files")
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: freshSibling.path),
+            "subdirectory download must preserve fresh .partial files guarded by minAgeSeconds")
     }
 
     func testLoadWithRecoveryFallsBackToPurgeWhenResumeStillFailsLoad() async throws {

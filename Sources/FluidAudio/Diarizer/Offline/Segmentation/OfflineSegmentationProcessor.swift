@@ -162,7 +162,8 @@ public struct OfflineSegmentationProcessor {
         segmentationModel: MLModel,
         config: OfflineDiarizerConfig,
         chunkHandler: SegmentationChunkHandler? = nil,
-        retainLogProbs: Bool = true
+        retainLogProbs: Bool = true,
+        retainNestedSpeakerWeights: Bool = false
     ) async throws -> SegmentationOutput {
         guard !audioSamples.isEmpty else {
             throw OfflineDiarizationError.noSpeechDetected
@@ -173,7 +174,8 @@ public struct OfflineSegmentationProcessor {
             segmentationModel: segmentationModel,
             config: config,
             chunkHandler: chunkHandler,
-            retainLogProbs: retainLogProbs
+            retainLogProbs: retainLogProbs,
+            retainNestedSpeakerWeights: retainNestedSpeakerWeights
         )
     }
 
@@ -186,7 +188,32 @@ public struct OfflineSegmentationProcessor {
         chunkHandler: SegmentationChunkHandler? = nil,
         maxChunks: Int? = nil,
         warmup: Bool = true,
-        retainLogProbs: Bool = true
+        retainLogProbs: Bool = true,
+        retainNestedSpeakerWeights: Bool = false
+    ) async throws -> SegmentationOutput {
+        try await process(
+            audioSource: audioSource,
+            config: config,
+            chunkHandler: chunkHandler,
+            maxChunks: maxChunks,
+            warmup: warmup,
+            retainLogProbs: retainLogProbs,
+            retainNestedSpeakerWeights: retainNestedSpeakerWeights,
+            predict: { provider, options in
+                try await segmentationModel.prediction(from: provider, options: options)
+            }
+        )
+    }
+
+    func process(
+        audioSource: AudioSampleSource,
+        config: OfflineDiarizerConfig,
+        chunkHandler: SegmentationChunkHandler? = nil,
+        maxChunks: Int? = nil,
+        warmup: Bool = true,
+        retainLogProbs: Bool = true,
+        retainNestedSpeakerWeights: Bool = false,
+        predict: (MLFeatureProvider, MLPredictionOptions) async throws -> MLFeatureProvider
     ) async throws -> SegmentationOutput {
         let totalSamples = audioSource.sampleCount
         guard totalSamples > 0 else {
@@ -199,10 +226,13 @@ public struct OfflineSegmentationProcessor {
         var logProbChunks: [[[Float]]] = []
         var logProbsArgmax: [Int32] = []
         var lastClasses = 0
-        var weightChunks: [[[Float]]] = []
+        var speakerWeightsFlat: [Float] = []
+        var nestedWeightChunks: [[[Float]]] = []
         var chunkOffsets: [Double] = []
         var frameDuration: Double = 0
         var numFrames = 0
+        var processedChunkCount = 0
+        var nonFiniteFrameCount = 0
         let speakerCount = Self.speakerCount
         let powersetCount = Self.powerset.count
 
@@ -256,7 +286,7 @@ public struct OfflineSegmentationProcessor {
             if #available(macOS 14.0, iOS 17.0, *) {
                 warmupArray.prefetchToNeuralEngine()
             }
-            _ = try await segmentationModel.prediction(from: warmupProvider, options: warmupOptions)
+            _ = try await predict(warmupProvider, warmupOptions)
         }
 
         func populateWindow(
@@ -395,7 +425,7 @@ public struct OfflineSegmentationProcessor {
             let predictionState = signposter.beginInterval("Segmentation Model Prediction")
             try Task.checkCancellation()
             let predictionStart = clock.now
-            let output = try await segmentationModel.prediction(from: provider, options: options)
+            let output = try await predict(provider, options)
             predictionDuration += predictionStart.duration(to: clock.now)
             signposter.endInterval("Segmentation Model Prediction", predictionState)
 
@@ -447,6 +477,12 @@ public struct OfflineSegmentationProcessor {
             if logProbsArgmax.isEmpty, frames > 0 {
                 logProbsArgmax.reserveCapacity(estimatedChunks * frames)
             }
+            if speakerWeightsFlat.isEmpty, frames > 0 {
+                speakerWeightsFlat.reserveCapacity(estimatedChunks * frames * speakerCount)
+            }
+            if retainNestedSpeakerWeights, nestedWeightChunks.isEmpty {
+                nestedWeightChunks.reserveCapacity(estimatedChunks)
+            }
 
             let logitsPointer = logitsArray.dataPointer.assumingMemoryBound(to: Float.self)
 
@@ -467,11 +503,15 @@ public struct OfflineSegmentationProcessor {
                     )
                     : []
 
-                var chunkSpeakerProbs = Array(
-                    repeating: Array(repeating: Float.zero, count: speakerCount),
-                    count: frames
-                )
+                var chunkSpeakerProbs: [[Float]] =
+                    retainNestedSpeakerWeights
+                    ? Array(
+                        repeating: Array(repeating: Float.zero, count: speakerCount),
+                        count: frames
+                    )
+                    : []
 
+                let chunkFlatStart = speakerWeightsFlat.count
                 let baseIndex = localIndex * frames * classes
 
                 for frameIndex in 0..<frames {
@@ -501,6 +541,9 @@ public struct OfflineSegmentationProcessor {
                             bestIndex = result.bestIndex
                             frameIsValid = result.isValid
                         }
+                    }
+                    if !frameIsValid {
+                        nonFiniteFrameCount += 1
                     }
                     logProbsArgmax.append(Int32(bestIndex))
 
@@ -550,9 +593,14 @@ public struct OfflineSegmentationProcessor {
                         probabilityBuffer,
                         classes: classes
                     )
-                    chunkSpeakerProbs[frameIndex][0] = s0
-                    chunkSpeakerProbs[frameIndex][1] = s1
-                    chunkSpeakerProbs[frameIndex][2] = s2
+                    speakerWeightsFlat.append(s0)
+                    speakerWeightsFlat.append(s1)
+                    speakerWeightsFlat.append(s2)
+                    if retainNestedSpeakerWeights {
+                        chunkSpeakerProbs[frameIndex][0] = s0
+                        chunkSpeakerProbs[frameIndex][1] = s1
+                        chunkSpeakerProbs[frameIndex][2] = s2
+                    }
 
                     if frameIsValid {
                         let speechProbability = max(0, min(1, 1 - emptyProbability))
@@ -562,12 +610,17 @@ public struct OfflineSegmentationProcessor {
                     }
                 }
 
+                let chunkFlatEnd = speakerWeightsFlat.count
+
                 // Pyannote community-1 powerset models provide powerset probabilities that we marginalize
                 // into per-speaker activity weights for each frame (0...1).
                 if retainLogProbs {
                     logProbChunks.append(chunkLogProbs)
                 }
-                weightChunks.append(chunkSpeakerProbs)
+                if retainNestedSpeakerWeights {
+                    nestedWeightChunks.append(chunkSpeakerProbs)
+                }
+                processedChunkCount += 1
 
                 if chunkEmissionEnabled, let chunkCallback {
                     let chunkOffsetSeconds = chunkOffsets.last ?? Double(offset) / Double(config.sampleRate)
@@ -576,7 +629,10 @@ public struct OfflineSegmentationProcessor {
                         chunkOffsetSeconds: chunkOffsetSeconds,
                         frameDuration: frameDuration,
                         logProbs: retainLogProbs ? chunkLogProbs : [],
-                        speakerWeights: chunkSpeakerProbs
+                        speakerWeightsFlat: Array(speakerWeightsFlat[chunkFlatStart..<chunkFlatEnd]),
+                        numFrames: frames,
+                        numSpeakers: speakerCount,
+                        speakerWeights: retainNestedSpeakerWeights ? chunkSpeakerProbs : []
                     )
                     if try await chunkCallback(chunk) == .stop {
                         chunkEmissionEnabled = false
@@ -584,10 +640,12 @@ public struct OfflineSegmentationProcessor {
                 }
 
                 if globalChunkIndex == 0 {
-                    let speakerCoverage = chunkSpeakerProbs.reduce(into: Array(repeating: 0, count: speakerCount)) {
-                        counts, frame in
-                        for (index, probability) in frame.enumerated() where probability >= onsetThreshold {
-                            counts[index] += 1
+                    var speakerCoverage = Array(repeating: 0, count: speakerCount)
+                    for frameIndex in 0..<frames {
+                        let frameBase = chunkFlatStart + frameIndex * speakerCount
+                        for speakerIndex in 0..<speakerCount
+                        where speakerWeightsFlat[frameBase + speakerIndex] >= onsetThreshold {
+                            speakerCoverage[speakerIndex] += 1
                         }
                     }
                     logger.debug("Chunk 0 speaker frame counts: \(speakerCoverage)")
@@ -616,7 +674,7 @@ public struct OfflineSegmentationProcessor {
         }
 
         let totalFramesWithSpeech = speechFrameCount
-        let totalFramesOverall = numFrames * weightChunks.count
+        let totalFramesOverall = numFrames * processedChunkCount
         if totalFramesOverall > 0 {
             let ratio = Double(totalFramesWithSpeech) / Double(totalFramesOverall)
             let ratioString = String(format: "%.3f", ratio)
@@ -624,6 +682,11 @@ public struct OfflineSegmentationProcessor {
             let durationString = String(format: "%.1f", predictedDuration)
             logger.debug(
                 "Segmentation mask speech frames = \(totalFramesWithSpeech) / \(totalFramesOverall) (ratio=\(ratioString), speechSeconds≈\(durationString)s)"
+            )
+        }
+        if nonFiniteFrameCount > 0 {
+            logger.warning(
+                "Segmentation encountered \(nonFiniteFrameCount) frame(s) with NaN or non-finite logits"
             )
         }
 
@@ -677,14 +740,16 @@ public struct OfflineSegmentationProcessor {
 
         return SegmentationOutput(
             logProbs: logProbChunks,
-            speakerWeights: weightChunks,
-            numChunks: weightChunks.count,
+            speakerWeights: nestedWeightChunks,
+            speakerWeightsFlat: speakerWeightsFlat,
+            numChunks: processedChunkCount,
             numFrames: numFrames,
             numSpeakers: speakerCount,
             chunkOffsets: chunkOffsets,
             frameDuration: frameDuration,
             logProbsArgmax: logProbsArgmax,
-            logProbsClasses: lastClasses
+            logProbsClasses: lastClasses,
+            nonFiniteFrameCount: nonFiniteFrameCount
         )
     }
 

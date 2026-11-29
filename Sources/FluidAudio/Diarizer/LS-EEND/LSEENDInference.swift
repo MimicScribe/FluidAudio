@@ -108,9 +108,10 @@ public class LSEENDModel {
             let maBase = probsMA.dataPointer.assumingMemoryBound(to: Float.self)
 
             probsOut.withUnsafeMutableBufferPointer { flatPtr in
+                guard let dstBase = flatPtr.baseAddress else { return }
                 vDSP_mmov(
                     maBase + warmup * frameStride,
-                    flatPtr.baseAddress!,
+                    dstBase,
                     vDSP_Length(outputSpeakers),
                     vDSP_Length(outputFrames),
                     vDSP_Length(frameStride),

@@ -78,48 +78,57 @@ struct OfflineReconstruction {
         var expectedCountSums = [Double](repeating: 0, count: totalFrames)
         var expectedCountWeights = [Double](repeating: 0, count: totalFrames)
 
-        for chunkIndex in 0..<segmentation.numChunks {
-            guard chunkIndex < segmentation.speakerWeights.count else { continue }
-            let chunkWeights = segmentation.speakerWeights[chunkIndex]
-            guard !chunkWeights.isEmpty else { continue }
+        let numFrames = segmentation.numFrames
+        let numSpeakers = segmentation.numSpeakers
+        let chunkStride = numFrames * numSpeakers
+        let availableChunks = segmentation.effectiveSpeakerWeightChunkCount
 
-            let chunkOffset = chunkStartTime(for: chunkIndex, segmentation: segmentation)
-            let chunkAssignments =
-                chunkIndex < hardClusters.count
-                ? hardClusters[chunkIndex] : Array(repeating: -2, count: segmentation.numSpeakers)
+        if chunkStride > 0 {
+            for chunkIndex in 0..<availableChunks {
+                let chunkOffset = chunkStartTime(for: chunkIndex, segmentation: segmentation)
+                let chunkAssignments =
+                    chunkIndex < hardClusters.count
+                    ? hardClusters[chunkIndex] : Array(repeating: -2, count: numSpeakers)
 
-            for frameIndex in 0..<chunkWeights.count {
-                let frameStart = chunkOffset + Double(frameIndex) * frameDuration
-                var globalFrame = Int((frameStart / frameDuration).rounded())
-                if globalFrame < 0 {
-                    globalFrame = 0
-                } else if globalFrame >= totalFrames {
-                    globalFrame = totalFrames - 1
-                }
+                let chunkSlice = segmentation.speakerWeightsSlice(chunk: chunkIndex)
+                guard chunkSlice.count == chunkStride else { continue }
+                let sliceStart = chunkSlice.startIndex
+                let assignmentCount = min(numSpeakers, chunkAssignments.count)
 
-                let weights = chunkWeights[frameIndex]
-                var frameActivations = [Double](repeating: 0, count: clusterCount)
-
-                for speakerIndex in 0..<min(weights.count, chunkAssignments.count) {
-                    let cluster = chunkAssignments[speakerIndex]
-                    guard cluster >= 0, cluster < clusterCount else { continue }
-                    let value = Double(weights[speakerIndex])
-                    if value > frameActivations[cluster] {
-                        frameActivations[cluster] = value
+                for frameIndex in 0..<numFrames {
+                    let frameStart = chunkOffset + Double(frameIndex) * frameDuration
+                    var globalFrame = Int((frameStart / frameDuration).rounded())
+                    if globalFrame < 0 {
+                        globalFrame = 0
+                    } else if globalFrame >= totalFrames {
+                        globalFrame = totalFrames - 1
                     }
-                }
 
-                let expectedCount = weights.reduce(0.0) { partialSum, value in
-                    partialSum + Double(value)
-                }
-                expectedCountSums[globalFrame] += expectedCount
-                expectedCountWeights[globalFrame] += 1
+                    let frameBase = sliceStart + frameIndex * numSpeakers
+                    var frameActivations = [Double](repeating: 0, count: clusterCount)
 
-                for cluster in 0..<clusterCount {
-                    let value = frameActivations[cluster]
-                    if value > 0 {
-                        activationSums[globalFrame][cluster] += value
-                        activationCounts[globalFrame][cluster] += 1
+                    for speakerIndex in 0..<assignmentCount {
+                        let cluster = chunkAssignments[speakerIndex]
+                        guard cluster >= 0, cluster < clusterCount else { continue }
+                        let value = Double(chunkSlice[frameBase + speakerIndex])
+                        if value > frameActivations[cluster] {
+                            frameActivations[cluster] = value
+                        }
+                    }
+
+                    var expectedCount = 0.0
+                    for speakerIndex in 0..<numSpeakers {
+                        expectedCount += Double(chunkSlice[frameBase + speakerIndex])
+                    }
+                    expectedCountSums[globalFrame] += expectedCount
+                    expectedCountWeights[globalFrame] += 1
+
+                    for cluster in 0..<clusterCount {
+                        let value = frameActivations[cluster]
+                        if value > 0 {
+                            activationSums[globalFrame][cluster] += value
+                            activationCounts[globalFrame][cluster] += 1
+                        }
                     }
                 }
             }

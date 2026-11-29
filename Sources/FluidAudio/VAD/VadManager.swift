@@ -52,7 +52,7 @@ public actor VadManager {
 
     private var vadModel: MLModel?
     private var inferenceResources: InferenceResources?
-    private var outputBackingsRejected = false
+    internal let outputBackingsPolicy = OutputBackingsPolicy()
 
     public var isAvailable: Bool {
         return vadModel != nil
@@ -132,7 +132,7 @@ public actor VadManager {
         self.config = config
         self.vadModel = nil
         self.inferenceResources = nil
-        self.outputBackingsRejected = false
+        self.outputBackingsPolicy.reset()
         logger.info("VAD initialized in logic-only mode (no model loaded)")
     }
 
@@ -141,7 +141,7 @@ public actor VadManager {
         self.config = config
         self.vadModel = vadModel
         self.inferenceResources = Self.makeInferenceResources(for: vadModel, logger: logger)
-        self.outputBackingsRejected = false
+        self.outputBackingsPolicy.reset()
         logger.info("VAD initialized with provided model")
     }
 
@@ -183,7 +183,7 @@ public actor VadManager {
 
         self.vadModel = vadModel
         self.inferenceResources = Self.makeInferenceResources(for: vadModel, logger: logger)
-        self.outputBackingsRejected = false
+        self.outputBackingsPolicy.reset()
         logger.info("VAD model loaded successfully")
     }
 
@@ -648,21 +648,27 @@ public actor VadManager {
     ) throws -> (vadOutput: MLMultiArray, newHidden: MLMultiArray, newCell: MLMultiArray) {
         let provider = resources.providers[inputBank]
         let output: MLFeatureProvider
-
-        if !outputBackingsRejected, let backings = resources.outputBackings {
-            do {
-                output = try model.prediction(from: provider, options: backings.options[inputBank])
-            } catch {
-                if !Task.isCancelled {
-                    outputBackingsRejected = true
-                    logger.warning(
-                        "VAD outputBackings rejected by CoreML (\(error.localizedDescription)); retrying without outputBackings"
-                    )
-                    output = try model.prediction(from: provider)
-                } else {
-                    throw error
+        if let backings = resources.outputBackings {
+            let logger = self.logger
+            output = try outputBackingsPolicy.attempt(
+                backed: {
+                    try model.prediction(from: provider, options: backings.options[inputBank])
+                },
+                unbacked: {
+                    try model.prediction(from: provider)
+                },
+                onBackingFallback: { errorDescription, failures, disabled in
+                    if disabled {
+                        logger.warning(
+                            "VAD outputBackings permanently disabled after \(failures) consecutive failures (\(errorDescription)); retried without outputBackings"
+                        )
+                    } else {
+                        logger.warning(
+                            "VAD outputBackings failure \(failures)/\(OutputBackingsPolicy.maxConsecutiveBackingFailures) (\(errorDescription)); retried without outputBackings"
+                        )
+                    }
                 }
-            }
+            )
         } else {
             output = try model.prediction(from: provider)
         }

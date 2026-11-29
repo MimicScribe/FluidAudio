@@ -745,6 +745,35 @@ public enum ModelHub {
             }
         }
 
+        // Sweep any stale orphan .partial/.etag staging files inside the downloaded
+        // subdirectory (e.g. Nemotron compiled bundles with renamed/removed weights).
+        if !subdirectory.isEmpty {
+            let targetRoot = repoDirectory.appendingPathComponent(subdirectory)
+            let rootPrefix = repoDirectory.standardizedFileURL.path + "/"
+            let skipGuard: ((URL) -> Bool)? = shouldSkip.map { predicate in
+                { itemURL in
+                    let itemPath = itemURL.standardizedFileURL.path
+                    guard itemPath.hasPrefix(rootPrefix) else { return false }
+                    var relative = String(itemPath.dropFirst(rootPrefix.count))
+                    if predicate(relative) { return true }
+                    if relative.hasSuffix(".etag") {
+                        relative = String(relative.dropLast(".etag".count))
+                        if predicate(relative) { return true }
+                    }
+                    if relative.hasSuffix(".partial") {
+                        relative = String(relative.dropLast(".partial".count))
+                        if predicate(relative) { return true }
+                    }
+                    return false
+                }
+            }
+            ModelCache.sweepPartialDownloads(at: targetRoot, shouldSkipPath: skipGuard)
+        } else {
+            for file in filesToDownload {
+                ModelCache.sweepPartialDownloads(at: repoDirectory.appendingPathComponent(file.path))
+            }
+        }
+
         logger.info("Downloaded \(subdirectory) from \(repo.folderName)")
     }
 

@@ -45,18 +45,91 @@ private struct OfflineChunkBatchInfo: Sendable {
     let chunkIndex: Int
     let chunkOffsetSeconds: Double
     let frameDuration: Double
-    let speakerWeights: [[Float]]
+    let speakerWeights: ArraySlice<Float>
+    let numFrames: Int
+    let numSpeakers: Int
+}
 
-    init(
-        chunkIndex: Int,
-        chunkOffsetSeconds: Double,
-        frameDuration: Double,
-        speakerWeights: [[Float]]
-    ) {
-        self.chunkIndex = chunkIndex
-        self.chunkOffsetSeconds = chunkOffsetSeconds
-        self.frameDuration = frameDuration
-        self.speakerWeights = speakerWeights
+/// Lazy, zero-copy sequence over `SegmentationOutput`'s flat weight buffer so
+/// non-streaming extraction reads one chunk slice on demand instead of copying
+/// the entire flat buffer up front.
+private struct SegmentationOutputChunkSequence: AsyncSequence, Sendable {
+    typealias Element = OfflineChunkBatchInfo
+
+    let segmentation: SegmentationOutput
+    let defaultWindowDuration: Double
+
+    struct AsyncIterator: AsyncIteratorProtocol {
+        let segmentation: SegmentationOutput
+        let defaultWindowDuration: Double
+        let chunkCount: Int
+        var nextIndex: Int = 0
+
+        mutating func next() async -> OfflineChunkBatchInfo? {
+            while nextIndex < chunkCount {
+                let chunkIndex = nextIndex
+                nextIndex += 1
+                let slice = segmentation.speakerWeightsSlice(chunk: chunkIndex)
+                guard !slice.isEmpty, segmentation.numFrames > 0, segmentation.numSpeakers > 0 else {
+                    continue
+                }
+                let chunkOffsetSeconds =
+                    segmentation.chunkOffsets.indices.contains(chunkIndex)
+                    ? segmentation.chunkOffsets[chunkIndex]
+                    : Double(chunkIndex) * defaultWindowDuration
+                return OfflineChunkBatchInfo(
+                    chunkIndex: chunkIndex,
+                    chunkOffsetSeconds: chunkOffsetSeconds,
+                    frameDuration: segmentation.frameDuration,
+                    speakerWeights: slice,
+                    numFrames: segmentation.numFrames,
+                    numSpeakers: segmentation.numSpeakers
+                )
+            }
+            return nil
+        }
+    }
+
+    func makeAsyncIterator() -> AsyncIterator {
+        AsyncIterator(
+            segmentation: segmentation,
+            defaultWindowDuration: defaultWindowDuration,
+            chunkCount: segmentation.effectiveSpeakerWeightChunkCount
+        )
+    }
+}
+
+/// Adapts a stream of `SegmentationChunk`s into zero-copy `OfflineChunkBatchInfo`
+/// items backed by `chunk.speakerWeightsFlat[...]`.
+private struct SegmentationChunkAdapterSequence<Base: AsyncSequence>: AsyncSequence
+where Base.Element == SegmentationChunk {
+    typealias Element = OfflineChunkBatchInfo
+
+    let base: Base
+
+    struct AsyncIterator: AsyncIteratorProtocol {
+        var iterator: Base.AsyncIterator
+
+        mutating func next() async throws -> OfflineChunkBatchInfo? {
+            while let chunk = try await iterator.next() {
+                guard !chunk.speakerWeightsFlat.isEmpty, chunk.numFrames > 0, chunk.numSpeakers > 0 else {
+                    continue
+                }
+                return OfflineChunkBatchInfo(
+                    chunkIndex: chunk.chunkIndex,
+                    chunkOffsetSeconds: chunk.chunkOffsetSeconds,
+                    frameDuration: chunk.frameDuration,
+                    speakerWeights: chunk.speakerWeightsFlat[...],
+                    numFrames: chunk.numFrames,
+                    numSpeakers: chunk.numSpeakers
+                )
+            }
+            return nil
+        }
+    }
+
+    func makeAsyncIterator() -> AsyncIterator {
+        AsyncIterator(iterator: base.makeAsyncIterator())
     }
 }
 
@@ -86,7 +159,6 @@ private struct EmbeddingConsumerState {
     var pendingMetadata: [OfflineEmbeddingPending]
     var embeddingCache: [Int: CachedSpeakerEmbedding]
     var carryOut: EmbeddingSkipCarry?
-    var rowMajorScratch: [Float]
     var transposedScratch: [Float]
     var processedMasks: Int = 0
     var fallbackMaskCount: Int = 0
@@ -110,7 +182,6 @@ private struct EmbeddingConsumerState {
         self.pendingMetadata.reserveCapacity(maxPLDABatch)
         self.embeddingCache = [:]
         self.carryOut = nil
-        self.rowMajorScratch = []
         self.transposedScratch = []
     }
 }
@@ -158,7 +229,7 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
     private let modelBatchLimit: Int
     private let embeddingOutputName: String
     private let embeddingOutputBacking: MLMultiArray?
-    private let embeddingBackingRejected = OSAllocatedUnfairLock<Bool>(initialState: false)
+    internal let outputBackingsPolicy = OutputBackingsPolicy()
 
     init(
         fbankModel: MLModel,
@@ -281,42 +352,17 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
         audioSource: AudioSampleSource,
         segmentation: SegmentationOutput
     ) async throws -> [TimedEmbedding] {
-        let stream = AsyncThrowingStream<SegmentationChunk, Error> { continuation in
-            for chunkIndex in 0..<segmentation.numChunks {
-                guard segmentation.speakerWeights.indices.contains(chunkIndex) else { continue }
-                let chunkSpeakerWeights = segmentation.speakerWeights[chunkIndex]
-                guard !chunkSpeakerWeights.isEmpty else { continue }
-
-                let chunkOffsetSeconds: Double
-                if segmentation.chunkOffsets.indices.contains(chunkIndex) {
-                    chunkOffsetSeconds = segmentation.chunkOffsets[chunkIndex]
-                } else {
-                    chunkOffsetSeconds = Double(chunkIndex) * config.windowDuration
-                }
-
-                let chunkLogProbs: [[Float]]
-                if segmentation.logProbs.indices.contains(chunkIndex) {
-                    chunkLogProbs = segmentation.logProbs[chunkIndex]
-                } else {
-                    chunkLogProbs = []
-                }
-
-                let chunk = SegmentationChunk(
-                    chunkIndex: chunkIndex,
-                    chunkOffsetSeconds: chunkOffsetSeconds,
-                    frameDuration: segmentation.frameDuration,
-                    logProbs: chunkLogProbs,
-                    speakerWeights: chunkSpeakerWeights
-                )
-                continuation.yield(chunk)
-            }
-            continuation.finish()
-        }
-
-        return try await extractEmbeddings(
-            audioSource: audioSource,
-            segmentationStream: stream
+        let sequence = SegmentationOutputChunkSequence(
+            segmentation: segmentation,
+            defaultWindowDuration: config.windowDuration
         )
+        return try await extractEmbeddingsFromInfoStream(
+            audioSource: audioSource,
+            chunkStream: sequence,
+            carryIn: nil,
+            captureCarryAfterChunk: nil,
+            warmup: true
+        ).embeddings
     }
 
     /// Extract a single raw 256-dim embedding over an exact time span of the audio.
@@ -413,6 +459,23 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
         warmup: Bool
     ) async throws -> (embeddings: [TimedEmbedding], carryOut: EmbeddingSkipCarry?)
     where S.Element == SegmentationChunk {
+        try await extractEmbeddingsFromInfoStream(
+            audioSource: audioSource,
+            chunkStream: SegmentationChunkAdapterSequence(base: segmentationStream),
+            carryIn: carryIn,
+            captureCarryAfterChunk: captureCarryAfterChunk,
+            warmup: warmup
+        )
+    }
+
+    private func extractEmbeddingsFromInfoStream<S: AsyncSequence>(
+        audioSource: AudioSampleSource,
+        chunkStream: S,
+        carryIn: EmbeddingSkipCarry?,
+        captureCarryAfterChunk: Int?,
+        warmup: Bool
+    ) async throws -> (embeddings: [TimedEmbedding], carryOut: EmbeddingSkipCarry?)
+    where S.Element == OfflineChunkBatchInfo {
         let maxPLDABatch = max(1, min(config.embeddingBatchSize, modelBatchLimit))
         let fbankBatchLimit = min(modelBatchLimit, 32)
 
@@ -441,7 +504,7 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
         }
 
         let fbankChannel = BoundedAsyncChannel<PreparedFbankBatch>(capacity: 1)
-        let streamBox = UncheckedSendableBox(value: segmentationStream)
+        let streamBox = UncheckedSendableBox(value: chunkStream)
 
         let (producerResult, consumerResult): (FbankProducerResult, EmbeddingConsumerResult) =
             try await withThrowingTaskGroup(of: ExtractionTaskResult.self) { group in
@@ -449,7 +512,7 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
                     do {
                         let result = try await self.runFbankProducer(
                             audioSource: audioSource,
-                            segmentationStream: streamBox.value,
+                            chunkStream: streamBox.value,
                             initialBatchPhase: initialBatchPhase,
                             fbankBatchLimit: fbankBatchLimit,
                             fbankChannel: fbankChannel
@@ -567,14 +630,11 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
         )
     }
 
-    private func resolveFrameDuration(_ chunk: SegmentationChunk) -> Double {
-        if chunk.frameDuration > 0 {
-            return chunk.frameDuration
+    private func resolveFrameDuration(frameDuration: Double, numFrames: Int) -> Double {
+        if frameDuration > 0 {
+            return frameDuration
         }
-        let frameCount = max(1, chunk.speakerWeights.count)
-        guard frameCount > 0 else {
-            return max(1e-3, config.windowDuration)
-        }
+        let frameCount = max(1, numFrames)
         return config.windowDuration / Double(frameCount)
     }
 
@@ -588,11 +648,11 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
 
     private func runFbankProducer<S: AsyncSequence>(
         audioSource: AudioSampleSource,
-        segmentationStream: S,
+        chunkStream: S,
         initialBatchPhase: Int,
         fbankBatchLimit: Int,
         fbankChannel: BoundedAsyncChannel<PreparedFbankBatch>
-    ) async throws -> FbankProducerResult where S.Element == SegmentationChunk {
+    ) async throws -> FbankProducerResult where S.Element == OfflineChunkBatchInfo {
         let chunkSize = config.samplesPerWindow
         let totalSamples = audioSource.sampleCount
         let clock = ContinuousClock()
@@ -638,13 +698,17 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
             return try await fbankChannel.send(preparedBatch)
         }
 
-        for try await chunk in segmentationStream {
+        for try await chunk in chunkStream {
             try Task.checkCancellation()
 
-            let chunkSpeakerWeights = chunk.speakerWeights
-            guard !chunkSpeakerWeights.isEmpty else { continue }
+            guard !chunk.speakerWeights.isEmpty, chunk.numFrames > 0, chunk.numSpeakers > 0 else {
+                continue
+            }
 
-            let frameDuration = resolveFrameDuration(chunk)
+            let frameDuration = resolveFrameDuration(
+                frameDuration: chunk.frameDuration,
+                numFrames: chunk.numFrames
+            )
             let chunkOffsetSeconds =
                 chunk.chunkOffsetSeconds.isFinite
                 ? chunk.chunkOffsetSeconds
@@ -684,7 +748,9 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
                     chunkIndex: chunk.chunkIndex,
                     chunkOffsetSeconds: chunkOffsetSeconds,
                     frameDuration: frameDuration,
-                    speakerWeights: chunkSpeakerWeights
+                    speakerWeights: chunk.speakerWeights,
+                    numFrames: chunk.numFrames,
+                    numSpeakers: chunk.numSpeakers
                 )
             )
 
@@ -830,10 +896,11 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
         state: inout EmbeddingConsumerState
     ) async throws {
         let overlapThreshold: Float = 1e-3
-        let chunkSpeakerWeights = info.speakerWeights
-        guard !chunkSpeakerWeights.isEmpty else { return }
-        let frameCount = chunkSpeakerWeights.count
-        guard let speakerCount = chunkSpeakerWeights.first?.count, speakerCount > 0 else { return }
+        let flatWeights = info.speakerWeights
+        let frameCount = info.numFrames
+        let speakerCount = info.numSpeakers
+        let totalWeightCount = frameCount * speakerCount
+        guard frameCount > 0, speakerCount > 0, flatWeights.count >= totalWeightCount else { return }
 
         let minFramesForEmbedding = requiredMinFrames(for: info.frameDuration)
 
@@ -841,10 +908,12 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
         var cleanMask = [Float](repeating: 0, count: frameCount)
         let overlapFrames: [Bool]
         if config.embeddingExcludeOverlap {
+            let sliceStart = flatWeights.startIndex
             var frames = [Bool](repeating: false, count: frameCount)
-            for (frame, weights) in chunkSpeakerWeights.enumerated() {
+            for frame in 0..<frameCount {
+                let rowBase = sliceStart + frame * speakerCount
                 var active = 0
-                for value in weights where value > overlapThreshold {
+                for speaker in 0..<speakerCount where flatWeights[rowBase + speaker] > overlapThreshold {
                     active += 1
                     if active > 1 {
                         frames[frame] = true
@@ -857,33 +926,16 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
             overlapFrames = []
         }
 
-        let totalWeightCount = frameCount * speakerCount
-        guard totalWeightCount > 0 else { return }
-
-        if state.rowMajorScratch.count < totalWeightCount {
-            state.rowMajorScratch = [Float](repeating: 0, count: totalWeightCount)
-        }
         if state.transposedScratch.count < totalWeightCount {
             state.transposedScratch = [Float](repeating: 0, count: totalWeightCount)
         }
 
-        state.rowMajorScratch.withUnsafeMutableBufferPointer { rowMajorBuffer in
+        flatWeights.withUnsafeBufferPointer { rowMajorBuffer in
             state.transposedScratch.withUnsafeMutableBufferPointer { transposedBuffer in
                 guard
                     let rowMajorPointer = rowMajorBuffer.baseAddress,
                     let transposedPointer = transposedBuffer.baseAddress
                 else { return }
-
-                vDSP_vclr(rowMajorPointer, 1, vDSP_Length(totalWeightCount))
-
-                for (frameIndex, weights) in chunkSpeakerWeights.enumerated() {
-                    let destination = rowMajorPointer.advanced(by: frameIndex * speakerCount)
-                    let copyCount = min(weights.count, speakerCount)
-                    weights.withUnsafeBufferPointer { rowPointer in
-                        guard let rowPtrBase = rowPointer.baseAddress, copyCount > 0 else { return }
-                        destination.update(from: rowPtrBase, count: copyCount)
-                    }
-                }
 
                 // 2026-08-20 MimicScribe fork divergence — the THIRD #523 revert.
                 // Upstream's (speakerCount, frameCount) is the correct transpose of a
@@ -1189,32 +1241,44 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
                     weightInputName: MLFeatureValue(multiArray: weightsArray),
                 ]
             )
-            let options = MLPredictionOptions()
-            var usedOutputBacking = false
-            if let backing = embeddingOutputBacking, !embeddingBackingRejected.withLock({ $0 }) {
-                options.outputBackings = [embeddingOutputName: backing]
-                usedOutputBacking = true
-            }
-
-            let embeddingArray: MLMultiArray
-            do {
-                let output = try embeddingModel.prediction(from: provider, options: options)
-                guard let array = output.featureValue(for: embeddingOutputName)?.multiArrayValue else {
-                    throw OfflineDiarizationError.processingFailed("Embedding model missing \(embeddingOutputName) output")
-                }
-                embeddingArray = array
-            } catch {
-                guard usedOutputBacking else { throw error }
-                embeddingBackingRejected.withLock { $0 = true }
-                logger.debug(
-                    "Embedding outputBackings rejected; retrying without outputBackings: \(error.localizedDescription)"
-                )
+            let runUnbacked: () throws -> MLMultiArray = {
                 let retryOptions = MLPredictionOptions()
                 let output = try embeddingModel.prediction(from: provider, options: retryOptions)
                 guard let array = output.featureValue(for: embeddingOutputName)?.multiArrayValue else {
-                    throw OfflineDiarizationError.processingFailed("Embedding model missing \(embeddingOutputName) output")
+                    throw OfflineDiarizationError.processingFailed(
+                        "Embedding model missing \(embeddingOutputName) output")
                 }
-                embeddingArray = array
+                return array
+            }
+
+            let embeddingArray: MLMultiArray
+            if let backing = embeddingOutputBacking {
+                embeddingArray = try outputBackingsPolicy.attempt(
+                    backed: {
+                        let options = MLPredictionOptions()
+                        options.outputBackings = [embeddingOutputName: backing]
+                        let output = try embeddingModel.prediction(from: provider, options: options)
+                        guard let array = output.featureValue(for: embeddingOutputName)?.multiArrayValue else {
+                            throw OfflineDiarizationError.processingFailed(
+                                "Embedding model missing \(embeddingOutputName) output")
+                        }
+                        return array
+                    },
+                    unbacked: runUnbacked,
+                    onBackingFallback: { errorDescription, failures, disabled in
+                        if disabled {
+                            logger.warning(
+                                "Embedding outputBackings permanently disabled after \(failures) consecutive failures; retried without outputBackings: \(errorDescription)"
+                            )
+                        } else {
+                            logger.debug(
+                                "Embedding outputBackings failure \(failures)/\(OutputBackingsPolicy.maxConsecutiveBackingFailures); retried without outputBackings: \(errorDescription)"
+                            )
+                        }
+                    }
+                )
+            } else {
+                embeddingArray = try runUnbacked()
             }
 
             let pointer = embeddingArray.dataPointer.assumingMemoryBound(to: Float.self)

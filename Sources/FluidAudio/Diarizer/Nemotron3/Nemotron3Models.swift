@@ -35,6 +35,8 @@ public struct Nemotron3Models {
     private let hiresBacking: MLMultiArray
     private let embsBacking: MLMultiArray?
     private let predictionOptions: MLPredictionOptions
+    private let unbackedPredictionOptions = MLPredictionOptions()
+    internal let outputBackingsPolicy = OutputBackingsPolicy()
 
     private static let logger = AppLogger(category: "Nemotron3Models")
 
@@ -419,18 +421,33 @@ public struct Nemotron3Models {
         return (predsArray, hiresArray, chunkEmbs, encLen, inputPrepSeconds, predictSeconds)
     }
 
-    /// Predict with the preallocated output backings, dropping them for good if the
-    /// runtime still rejects them (e.g. after a failed ANE compile on M3 Max, #951).
+    /// Predict with the preallocated output backings. On transient failure, retry
+    /// without backings for that call; only disable backings permanently after
+    /// `OutputBackingsPolicy.maxConsecutiveBackingFailures` consecutive backing-only
+    /// failures (e.g. after a failed ANE compile on M3 Max, #951).
     private func predict(_ inputs: MLFeatureProvider) throws -> MLFeatureProvider {
-        do {
-            return try model.prediction(from: inputs, options: predictionOptions)
-        } catch {
-            guard !predictionOptions.outputBackings.isEmpty else { throw error }
-            Self.logger.warning(
-                "Output backings rejected (\(error.localizedDescription)); retrying without them")
-            predictionOptions.outputBackings = [:]
-            return try model.prediction(from: inputs, options: predictionOptions)
+        guard !predictionOptions.outputBackings.isEmpty else {
+            return try model.prediction(from: inputs, options: unbackedPredictionOptions)
         }
+        return try outputBackingsPolicy.attempt(
+            backed: {
+                try model.prediction(from: inputs, options: predictionOptions)
+            },
+            unbacked: {
+                try model.prediction(from: inputs, options: unbackedPredictionOptions)
+            },
+            onBackingFallback: { errorDescription, failures, disabled in
+                if disabled {
+                    Self.logger.warning(
+                        "Output backings permanently disabled after \(failures) consecutive failures (\(errorDescription)); retried without them"
+                    )
+                } else {
+                    Self.logger.warning(
+                        "Output backings failure \(failures)/\(OutputBackingsPolicy.maxConsecutiveBackingFailures) (\(errorDescription)); retried without them"
+                    )
+                }
+            }
+        )
     }
 
     // MARK: - Inference

@@ -7,7 +7,7 @@ import os
 @available(macOS 14.0, iOS 17.0, *)
 private final class PLDABufferPool: @unchecked Sendable {
     private let lock = NSLock()
-    private var outputBackingsRejected = false
+    let outputBackingsPolicy = OutputBackingsPolicy()
     private var inputPool: [Int: [MLMultiArray]] = [:]
     private var outputPool: [Int: [MLMultiArray]] = [:]
 
@@ -39,11 +39,10 @@ private final class PLDABufferPool: @unchecked Sendable {
     }
 
     func checkoutOutputBacking(batchSize: Int, rhoDimension: Int) throws -> MLMultiArray? {
-        lock.lock()
-        if outputBackingsRejected {
-            lock.unlock()
+        guard outputBackingsPolicy.shouldUseBackings else {
             return nil
         }
+        lock.lock()
         let existing = outputPool[batchSize]?.popLast()
         lock.unlock()
         if let existing {
@@ -56,8 +55,9 @@ private final class PLDABufferPool: @unchecked Sendable {
     }
 
     func returnOutputBacking(_ array: MLMultiArray, batchSize: Int) {
+        guard outputBackingsPolicy.shouldUseBackings else { return }
         lock.lock()
-        if !outputBackingsRejected {
+        if outputBackingsPolicy.shouldUseBackings {
             var list = outputPool[batchSize] ?? []
             if list.count < 4 {
                 list.append(array)
@@ -67,9 +67,8 @@ private final class PLDABufferPool: @unchecked Sendable {
         lock.unlock()
     }
 
-    func markOutputBackingsRejected() {
+    func clearOutputPool() {
         lock.lock()
-        outputBackingsRejected = true
         outputPool.removeAll()
         lock.unlock()
     }
@@ -104,6 +103,8 @@ public struct PLDATransform {
     }
 
     public var phiParameters: [Double] { psi }
+
+    internal var outputBackingsPolicy: OutputBackingsPolicy { bufferPool.outputBackingsPolicy }
 
     /// Transform a sequence of 256-dimensional embeddings into 128-dimensional
     /// PLDA-space rho features using the Core ML model exported from Pyannote.
@@ -280,43 +281,56 @@ public struct PLDATransform {
             }
         }
 
-        let (provider, options): (ZeroCopyDiarizerFeatureProvider, MLPredictionOptions) =
-            autoreleasepool {
-                let provider = ZeroCopyDiarizerFeatureProvider(
-                    features: ["embeddings": MLFeatureValue(multiArray: inputArray)]
-                )
-                let options = MLPredictionOptions()
-                if let leasedOutputBacking {
-                    options.outputBackings = ["rho": leasedOutputBacking]
-                }
-                return (provider, options)
-            }
-
-        let rhoArray: MLMultiArray
-        do {
-            let output = try await pldaRhoModel.prediction(from: provider, options: options)
-            rhoArray = try autoreleasepool {
-                guard let array = output.featureValue(for: "rho")?.multiArrayValue else {
-                    throw OfflineDiarizationError.processingFailed("PldaRho model did not produce rho output")
-                }
-                return array
-            }
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            guard leasedOutputBacking != nil, !Task.isCancelled else { throw error }
-            bufferPool.markOutputBackingsRejected()
-            logger.debug(
-                "PLDA rho outputBackings rejected; retrying without outputBackings: \(error.localizedDescription)"
+        let provider = autoreleasepool {
+            ZeroCopyDiarizerFeatureProvider(
+                features: ["embeddings": MLFeatureValue(multiArray: inputArray)]
             )
+        }
+
+        let runUnbacked: () async throws -> MLMultiArray = {
             let retryOptions = autoreleasepool { MLPredictionOptions() }
             let output = try await pldaRhoModel.prediction(from: provider, options: retryOptions)
-            rhoArray = try autoreleasepool {
+            return try autoreleasepool {
                 guard let array = output.featureValue(for: "rho")?.multiArrayValue else {
                     throw OfflineDiarizationError.processingFailed("PldaRho model did not produce rho output")
                 }
                 return array
             }
+        }
+
+        let rhoArray: MLMultiArray
+        if let leasedOutputBacking {
+            rhoArray = try await bufferPool.outputBackingsPolicy.attempt(
+                backed: {
+                    let options = autoreleasepool {
+                        let opts = MLPredictionOptions()
+                        opts.outputBackings = ["rho": leasedOutputBacking]
+                        return opts
+                    }
+                    let output = try await pldaRhoModel.prediction(from: provider, options: options)
+                    return try autoreleasepool {
+                        guard let array = output.featureValue(for: "rho")?.multiArrayValue else {
+                            throw OfflineDiarizationError.processingFailed("PldaRho model did not produce rho output")
+                        }
+                        return array
+                    }
+                },
+                unbacked: runUnbacked,
+                onBackingFallback: { errorDescription, failures, disabled in
+                    if disabled {
+                        bufferPool.clearOutputPool()
+                        logger.warning(
+                            "PLDA rho outputBackings permanently disabled after \(failures) consecutive failures; retried without outputBackings: \(errorDescription)"
+                        )
+                    } else {
+                        logger.debug(
+                            "PLDA rho outputBackings failure \(failures)/\(OutputBackingsPolicy.maxConsecutiveBackingFailures); retried without outputBackings: \(errorDescription)"
+                        )
+                    }
+                }
+            )
+        } else {
+            rhoArray = try await runUnbacked()
         }
 
         return autoreleasepool {

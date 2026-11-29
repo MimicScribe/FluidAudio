@@ -1,0 +1,190 @@
+import Foundation
+import XCTest
+
+@testable import FluidAudio
+
+@available(macOS 14.0, iOS 17.0, *)
+final class VBxClusteringPruningTests: XCTestCase {
+
+    /// Deterministic dataset with 3 well-separated active clusters at non-contiguous
+    /// original indices `{1, 4, 6}` and 5 dead clusters at `{0, 2, 3, 5, 7}` whose
+    /// mixture weights collapse below `1e-12` before iteration 2.
+    func testDeadClusterPruningMatchesUnprunedOnActiveClusters() throws {
+        let speakerCount = 8
+        let activeOriginals = [1, 4, 6]
+        let deadOriginals = [0, 2, 3, 5, 7]
+        let framesPerActive = 40
+        let frameCount = activeOriginals.count * framesPerActive
+        let dim = 16
+
+        var features = [Double](repeating: 0.0, count: frameCount * dim)
+        var initialGamma = [Double](repeating: 0.0, count: frameCount * speakerCount)
+
+        for (groupIdx, originalCluster) in activeOriginals.enumerated() {
+            for local in 0..<framesPerActive {
+                let frame = groupIdx * framesPerActive + local
+                initialGamma[frame * speakerCount + originalCluster] = 1.0
+                for d in 0..<dim {
+                    let wobble = 0.05 * sin(Double((frame * 13 + d * 7) % 31))
+                    let signal: Double
+                    switch groupIdx {
+                    case 0:
+                        signal = (d < 5) ? 6.0 : -0.5
+                    case 1:
+                        signal = (d >= 5 && d < 10) ? 6.0 : -0.5
+                    default:
+                        signal = (d >= 10) ? 6.0 : -0.5
+                    }
+                    features[frame * dim + d] = signal + wobble
+                }
+            }
+        }
+
+        let phi = [Double](repeating: 1.0, count: dim)
+
+        let pruned = try VBxClustering.runVBx(
+            features: features,
+            frameCount: frameCount,
+            dimension: dim,
+            phi: phi,
+            initialGamma: initialGamma,
+            speakerCount: speakerCount,
+            maxIterations: 10,
+            epsilon: 0.0,
+            Fa: 1.0,
+            Fb: 1.0,
+            initSmoothing: 7.0,
+            deadClusterPiThreshold: 1e-12
+        )
+
+        let unpruned = try VBxClustering.runVBx(
+            features: features,
+            frameCount: frameCount,
+            dimension: dim,
+            phi: phi,
+            initialGamma: initialGamma,
+            speakerCount: speakerCount,
+            maxIterations: 10,
+            epsilon: 0.0,
+            Fa: 1.0,
+            Fb: 1.0,
+            initSmoothing: 7.0,
+            deadClusterPiThreshold: 0.0
+        )
+
+        XCTAssertEqual(pruned.pi.count, speakerCount)
+        XCTAssertEqual(pruned.gamma.count, frameCount * speakerCount)
+        XCTAssertGreaterThanOrEqual(pruned.elbos.count, 4, "must run past iteration 2 so pruning executes")
+
+        // Confirm the dead clusters actually collapsed below 1e-12 in the unpruned baseline,
+        // proving the pruning branch fired in `pruned`.
+        for dead in deadOriginals {
+            XCTAssertLessThan(
+                unpruned.pi[dead], 1e-12,
+                "fixture must drive dead cluster \(dead) below 1e-12 so pruning fires"
+            )
+            XCTAssertEqual(
+                pruned.pi[dead], 0.0,
+                "pruned dead cluster \(dead) must scatter back as exact 0.0 in pi"
+            )
+        }
+
+        // Active cluster weights match the unpruned reference closely.
+        for active in activeOriginals {
+            XCTAssertGreaterThan(pruned.pi[active], 0.25)
+            XCTAssertEqual(pruned.pi[active], unpruned.pi[active], accuracy: 1e-9)
+        }
+        XCTAssertEqual(pruned.pi.reduce(0.0, +), 1.0, accuracy: 1e-12)
+
+        // Per-frame posteriors and hard argmax assignments match on every frame.
+        for t in 0..<frameCount {
+            let rowBase = t * speakerCount
+            var rowSum = 0.0
+            for s in 0..<speakerCount {
+                let pVal = pruned.gamma[rowBase + s]
+                let uVal = unpruned.gamma[rowBase + s]
+                rowSum += pVal
+                if deadOriginals.contains(s) {
+                    XCTAssertEqual(pVal, 0.0)
+                } else {
+                    XCTAssertEqual(pVal, uVal, accuracy: 1e-9)
+                }
+            }
+            XCTAssertEqual(rowSum, 1.0, accuracy: 1e-12)
+
+            let prunedBest = (0..<speakerCount).max(by: {
+                pruned.gamma[rowBase + $0] < pruned.gamma[rowBase + $1]
+            })
+            let unprunedBest = (0..<speakerCount).max(by: {
+                unpruned.gamma[rowBase + $0] < unpruned.gamma[rowBase + $1]
+            })
+            XCTAssertEqual(prunedBest, unprunedBest)
+        }
+
+        // ELBOs remain finite and closely aligned with the unpruned run.
+        let sharedElbos = min(pruned.elbos.count, unpruned.elbos.count)
+        for i in 0..<sharedElbos {
+            XCTAssertTrue(pruned.elbos[i].isFinite)
+            XCTAssertEqual(pruned.elbos[i], unpruned.elbos[i], accuracy: 1e-6)
+        }
+    }
+
+    /// Edge case where 11 of 12 initial clusters die and only a single non-zero
+    /// original cluster index (`7`) survives — verifies compaction & scatter-back
+    /// never collapse all clusters or mis-index the sole survivor.
+    func testDeadClusterPruningEdgeCaseNearlyAllClustersDead() throws {
+        let speakerCount = 12
+        let survivor = 7
+        let frameCount = 48
+        let dim = 12
+
+        var features = [Double](repeating: 0.0, count: frameCount * dim)
+        var initialGamma = [Double](repeating: 0.0, count: frameCount * speakerCount)
+        for t in 0..<frameCount {
+            initialGamma[t * speakerCount + survivor] = 1.0
+            for d in 0..<dim {
+                features[t * dim + d] = 5.0 + 0.03 * cos(Double((t * 11 + d * 5) % 29))
+            }
+        }
+        let phi = [Double](repeating: 1.0, count: dim)
+
+        let pruned = try VBxClustering.runVBx(
+            features: features,
+            frameCount: frameCount,
+            dimension: dim,
+            phi: phi,
+            initialGamma: initialGamma,
+            speakerCount: speakerCount,
+            maxIterations: 8,
+            epsilon: 0.0,
+            Fa: 1.0,
+            Fb: 1.0,
+            initSmoothing: 7.0,
+            deadClusterPiThreshold: 1e-12
+        )
+
+        XCTAssertEqual(pruned.elbos.count, 8, "must run past iteration 2 so pruning executes")
+        XCTAssertEqual(pruned.pi.count, speakerCount)
+        XCTAssertEqual(pruned.gamma.count, frameCount * speakerCount)
+        XCTAssertTrue(pruned.elbos.allSatisfy(\.isFinite))
+
+        for s in 0..<speakerCount {
+            if s == survivor {
+                XCTAssertEqual(pruned.pi[s], 1.0, accuracy: 1e-12)
+            } else {
+                XCTAssertEqual(pruned.pi[s], 0.0)
+            }
+        }
+
+        for t in 0..<frameCount {
+            let rowBase = t * speakerCount
+            for s in 0..<speakerCount {
+                if s == survivor {
+                    XCTAssertEqual(pruned.gamma[rowBase + s], 1.0, accuracy: 1e-12)
+                } else {
+                    XCTAssertEqual(pruned.gamma[rowBase + s], 0.0)
+                }
+            }
+        }
+    }
+}

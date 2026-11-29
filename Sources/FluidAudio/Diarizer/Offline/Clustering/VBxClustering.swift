@@ -175,7 +175,8 @@ public struct VBxClustering {
         epsilon: Double,
         Fa: Double,
         Fb: Double,
-        initSmoothing: Double
+        initSmoothing: Double,
+        deadClusterPiThreshold: Double = 1e-12
     ) throws -> (gamma: [Double], pi: [Double], elbos: [Double]) {
         var gamma = initialGamma
         let frameCountBlas = try makeBlasIndex(frameCount, label: "VBx frame count")
@@ -297,7 +298,6 @@ public struct VBxClustering {
         var currentSpeakerCountBlas = speakerCountBlas
         var currentSpeakerLength = speakerLength
         var activeToOriginal = Array(0..<speakerCount)
-        let deadClusterPiThreshold = 1e-12
 
         var previousElbo = -Double.greatestFiniteMagnitude
         var iterations = 0
