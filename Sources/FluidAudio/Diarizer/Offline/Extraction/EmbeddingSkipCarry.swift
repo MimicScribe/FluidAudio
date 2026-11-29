@@ -33,12 +33,46 @@ public struct EmbeddingSkipCarry: Sendable, Equatable {
     /// Windows of the current FBANK batch already processed before the next
     /// call's first window (0 = the next window starts a new batch).
     public var batchPhase: Int
+    /// Optional backend identity tag (e.g. `"monolithic"` or `"split:<manifestDigest>"`)
+    /// so carry state is invalidated if the embedding backend changes between slices.
+    public var backendTag: String?
 
-    public init(entries: [Int: Entry], batchPhase: Int) {
+    public init(entries: [Int: Entry], batchPhase: Int, backendTag: String? = nil) {
         self.entries = entries
         self.batchPhase = batchPhase
+        self.backendTag = backendTag
+    }
+
+    /// Returns `true` when `self.backendTag` or `expectedBackendTag` is `nil` (legacy untagged
+    /// carry) or when both tags match identically.
+    public func matchesBackend(_ expectedBackendTag: String?) -> Bool {
+        guard let existingTag = backendTag, let expectedTag = expectedBackendTag else {
+            return true
+        }
+        return existingTag == expectedTag
+    }
+
+    /// Returns `self` if `matchesBackend(expectedBackendTag)` holds, or a copy with `entries`
+    /// cleared and `backendTag` updated to `expectedBackendTag` while preserving `batchPhase`.
+    public func validated(forBackendTag expectedBackendTag: String?) -> EmbeddingSkipCarry {
+        if matchesBackend(expectedBackendTag) {
+            return self
+        }
+        return EmbeddingSkipCarry(
+            entries: [:],
+            batchPhase: batchPhase,
+            backendTag: expectedBackendTag
+        )
+    }
+
+    /// Looks up the cached entry for `speakerSlot`, returning `nil` if the backend tag mismatches.
+    public func entry(forSpeakerSlot speakerSlot: Int, backendTag expectedBackendTag: String? = nil) -> Entry? {
+        guard matchesBackend(expectedBackendTag) else {
+            return nil
+        }
+        return entries[speakerSlot]
     }
 
     /// A fresh batch with an empty cache — what a call without `carryIn` uses.
-    public static let empty = EmbeddingSkipCarry(entries: [:], batchPhase: 0)
+    public static let empty = EmbeddingSkipCarry(entries: [:], batchPhase: 0, backendTag: nil)
 }

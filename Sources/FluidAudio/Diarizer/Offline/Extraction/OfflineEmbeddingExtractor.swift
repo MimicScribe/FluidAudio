@@ -153,12 +153,40 @@ private struct FbankProducerResult: Sendable {
 }
 
 @available(macOS 14.0, iOS 17.0, *)
+private struct PendingSplitSpeaker: Sendable {
+    enum Resolution: Sendable {
+        case cached([Float])
+        case inFlightHit(poolIndex: Int)
+        case poolMiss(poolIndex: Int)
+    }
+
+    let chunkIndex: Int
+    let speakerIndex: Int
+    let ownedMask: [Float]
+    let maskSum: Float
+    let firstActive: Int
+    let lastActive: Int
+    let startTime: Double
+    let endTime: Double
+    var resolution: Resolution
+}
+
+@available(macOS 14.0, iOS 17.0, *)
+private struct InFlightSplitPool {
+    var speakers: [PendingSplitSpeaker]
+    let pendingBySpeaker: [Int: (mask: [Float], poolIndex: Int)]
+    let poolTask: Task<[[Float]], Never>
+}
+
+@available(macOS 14.0, iOS 17.0, *)
 private struct EmbeddingConsumerState {
     var embeddings: [TimedEmbedding]
     var pendingEmbeddings: [[Float]]
     var pendingMetadata: [OfflineEmbeddingPending]
     var embeddingCache: [Int: CachedSpeakerEmbedding]
     var carryOut: EmbeddingSkipCarry?
+    var inFlightSplitPool: InFlightSplitPool?
+    var splitWriteSlot: Int = 0
     var transposedScratch: [Float]
     var baseMaskScratch: [Float]
     var cleanMaskScratch: [Float]
@@ -880,7 +908,8 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
         case .split(let splitModels):
             splitExtractor = SplitWeSpeakerExtractor(
                 models: splitModels,
-                outputBackingsPolicy: outputBackingsPolicy
+                outputBackingsPolicy: outputBackingsPolicy,
+                doubleBuffered: true
             )
         case .monolithic:
             splitExtractor = nil
@@ -890,8 +919,11 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
         // Keyed by local speaker index (0..2 within each powerset chunk).
         // Cleared between FBANK batches to prevent stale cross-batch hits,
         // since speaker indices are local to each powerset chunk, not global IDs.
-        if let carryIn, carryIn.batchPhase > 0, carryIn.batchPhase < fbankBatchLimit {
-            for (slot, entry) in carryIn.entries {
+        // Entries are invalidated when `carryIn.backendTag` mismatches the active backend.
+        let expectedBackendTag = embeddingBackend.skipCarryBackendTag
+        let validatedCarry = carryIn?.validated(forBackendTag: expectedBackendTag)
+        if let validatedCarry, validatedCarry.batchPhase > 0, validatedCarry.batchPhase < fbankBatchLimit {
+            for (slot, entry) in validatedCarry.entries {
                 state.embeddingCache[slot] = CachedSpeakerEmbedding(
                     mask: entry.mask,
                     embedding: entry.embedding
@@ -899,45 +931,75 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
             }
         }
 
-        for try await var batch in fbankChannel {
-            for index in 0..<batch.infos.count {
-                try Task.checkCancellation()
-                if let fbankFeatures = batch.fbankOutputs[index] {
-                    try await processChunk(
-                        info: batch.infos[index],
-                        fbankFeatures: fbankFeatures,
-                        splitExtractor: splitExtractor,
-                        maxPLDABatch: maxPLDABatch,
-                        skipThreshold: skipThreshold,
-                        clock: clock,
-                        state: &state
-                    )
+        do {
+            for try await var batch in fbankChannel {
+                for index in 0..<batch.infos.count {
+                    try Task.checkCancellation()
+                    if let fbankFeatures = batch.fbankOutputs[index] {
+                        try await processChunk(
+                            info: batch.infos[index],
+                            fbankFeatures: fbankFeatures,
+                            splitExtractor: splitExtractor,
+                            maxPLDABatch: maxPLDABatch,
+                            skipThreshold: skipThreshold,
+                            clock: clock,
+                            state: &state
+                        )
+                    }
+                    batch.fbankOutputs[index] = nil
+                    if let captureCarryAfterChunk, batch.infos[index].chunkIndex == captureCarryAfterChunk {
+                        try await drainInFlightSplitPool(
+                            clock: clock,
+                            maxPLDABatch: maxPLDABatch,
+                            skipThreshold: skipThreshold,
+                            state: &state
+                        )
+                        let phase = batch.batchPhase + index + 1
+                        state.carryOut =
+                            phase >= fbankBatchLimit
+                            ? EmbeddingSkipCarry(entries: [:], batchPhase: 0, backendTag: expectedBackendTag)
+                            : EmbeddingSkipCarry(
+                                entries: state.embeddingCache.mapValues {
+                                    EmbeddingSkipCarry.Entry(mask: $0.mask, embedding: $0.embedding)
+                                },
+                                batchPhase: phase,
+                                backendTag: expectedBackendTag)
+                    }
                 }
-                batch.fbankOutputs[index] = nil
-                if let captureCarryAfterChunk, batch.infos[index].chunkIndex == captureCarryAfterChunk {
-                    let phase = batch.batchPhase + index + 1
-                    state.carryOut =
-                        phase >= fbankBatchLimit
-                        ? .empty
-                        : EmbeddingSkipCarry(
-                            entries: state.embeddingCache.mapValues {
-                                EmbeddingSkipCarry.Entry(mask: $0.mask, embedding: $0.embedding)
-                            },
-                            batchPhase: phase)
+
+                // Drain overlapped split pooling before resetting the batch-local skip cache.
+                try await drainInFlightSplitPool(
+                    clock: clock,
+                    maxPLDABatch: maxPLDABatch,
+                    skipThreshold: skipThreshold,
+                    state: &state
+                )
+
+                // Clear embedding skip cache AFTER processing this batch, before the next.
+                // Speaker indices are LOCAL to each powerset chunk (0, 1, 2) — not global IDs.
+                // Within a batch, consecutive overlapping windows share audio so speaker ordering
+                // is stable and cache hits are valid. Across batch boundaries the audio region
+                // shifts and speaker index assignments may change.
+                if skipThreshold != nil {
+                    state.embeddingCache.removeAll(keepingCapacity: true)
                 }
             }
 
-            // Clear embedding skip cache AFTER processing this batch, before the next.
-            // Speaker indices are LOCAL to each powerset chunk (0, 1, 2) — not global IDs.
-            // Within a batch, consecutive overlapping windows share audio so speaker ordering
-            // is stable and cache hits are valid. Across batch boundaries the audio region
-            // shifts and speaker index assignments may change.
-            if skipThreshold != nil {
-                state.embeddingCache.removeAll(keepingCapacity: true)
+            try await drainInFlightSplitPool(
+                clock: clock,
+                maxPLDABatch: maxPLDABatch,
+                skipThreshold: skipThreshold,
+                state: &state
+            )
+            try await flushPending(clock: clock, state: &state)
+        } catch {
+            if let inFlight = state.inFlightSplitPool {
+                state.inFlightSplitPool = nil
+                inFlight.poolTask.cancel()
+                _ = await inFlight.poolTask.value
             }
+            throw error
         }
-
-        try await flushPending(clock: clock, state: &state)
 
         return EmbeddingConsumerResult(
             embeddings: state.embeddings,
@@ -991,6 +1053,103 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
 
         state.pendingEmbeddings.removeAll(keepingCapacity: true)
         state.pendingMetadata.removeAll(keepingCapacity: true)
+    }
+
+    @discardableResult
+    private func drainInFlightSplitPool(
+        clock: ContinuousClock,
+        maxPLDABatch: Int,
+        skipThreshold: Float?,
+        state: inout EmbeddingConsumerState
+    ) async throws -> [[Float]] {
+        guard let inFlight = state.inFlightSplitPool else {
+            return []
+        }
+        state.inFlightSplitPool = nil
+        let waitStart = clock.now
+        let pooledEmbeddings = await inFlight.poolTask.value
+        state.embeddingDuration += waitStart.duration(to: clock.now)
+
+        for speaker in inFlight.speakers {
+            let embedding256: [Float]
+            switch speaker.resolution {
+            case .cached(let cachedEmbedding):
+                embedding256 = cachedEmbedding
+            case .inFlightHit(let poolIndex):
+                embedding256 = pooledEmbeddings[poolIndex]
+            case .poolMiss(let poolIndex):
+                let computed = pooledEmbeddings[poolIndex]
+                embedding256 = computed
+                if skipThreshold != nil {
+                    state.embeddingCache[speaker.speakerIndex] = CachedSpeakerEmbedding(
+                        mask: speaker.ownedMask,
+                        embedding: computed
+                    )
+                }
+            }
+            try await appendCommittedSpeaker(
+                chunkIndex: speaker.chunkIndex,
+                speakerIndex: speaker.speakerIndex,
+                ownedMask: speaker.ownedMask,
+                maskSum: speaker.maskSum,
+                firstActive: speaker.firstActive,
+                lastActive: speaker.lastActive,
+                startTime: speaker.startTime,
+                endTime: speaker.endTime,
+                embedding256: embedding256,
+                maxPLDABatch: maxPLDABatch,
+                clock: clock,
+                state: &state
+            )
+        }
+        return pooledEmbeddings
+    }
+
+    private func appendCommittedSpeaker(
+        chunkIndex: Int,
+        speakerIndex: Int,
+        ownedMask: [Float],
+        maskSum: Float,
+        firstActive: Int,
+        lastActive: Int,
+        startTime: Double,
+        endTime: Double,
+        embedding256: [Float],
+        maxPLDABatch: Int,
+        clock: ContinuousClock,
+        state: inout EmbeddingConsumerState
+    ) async throws {
+        state.processedMasks += 1
+        state.accumulatedMaskFrames += Double(maskSum)
+        state.pendingEmbeddings.append(embedding256)
+        state.pendingMetadata.append(
+            OfflineEmbeddingPending(
+                chunkIndex: chunkIndex,
+                speakerIndex: speakerIndex,
+                startFrame: firstActive,
+                endFrame: lastActive,
+                frameWeights: ownedMask,
+                startTime: startTime,
+                endTime: endTime,
+                embedding256: embedding256
+            )
+        )
+        if state.pendingEmbeddings.count == maxPLDABatch {
+            try await flushPending(clock: clock, state: &state)
+        }
+    }
+
+    /// Allocates a uniquely-owned `[Float]` snapshot from a reusable scratch buffer so storing
+    /// into `embeddingCache` or `OfflineEmbeddingPending` never triggers CoW aliasing.
+    internal static func copyMask(_ source: [Float], count: Int) -> [Float] {
+        [Float](unsafeUninitializedCapacity: count) { destination, initializedCount in
+            source.withUnsafeBufferPointer { src in
+                if let srcBase = src.baseAddress, let dstBase = destination.baseAddress, count > 0 {
+                    dstBase.initialize(from: srcBase, count: count)
+                }
+            }
+            initializedCount = count
+        }
     }
 
     private func processChunk(
@@ -1076,7 +1235,13 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
             }
         }
 
-        var chunkBackbonePacked = false
+        var splitSpeakers: [PendingSplitSpeaker] = []
+        var splitMissMasks: [[Float]] = []
+        var splitPendingBySpeaker: [Int: (mask: [Float], poolIndex: Int)] = [:]
+        if splitExtractor != nil {
+            splitSpeakers.reserveCapacity(speakerCount)
+            splitMissMasks.reserveCapacity(speakerCount)
+        }
 
         for speakerIndex in 0..<speakerCount {
             state.evaluatedMaskCount += 1
@@ -1113,7 +1278,7 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
             //     emptyMaskCount += 1
             //     continue
             // }
-            let maskToUse: [Float]
+            let useCleanMask: Bool
             let maskSum: Float
             if config.embeddingExcludeOverlap {
                 state.baseMaskScratch.withUnsafeBufferPointer { srcBuffer in
@@ -1139,15 +1304,15 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
 
                 let cleanSum = VDSPOperations.sum(state.cleanMaskScratch)
                 if cleanSum >= Float(minFramesForEmbedding) {
-                    maskToUse = state.cleanMaskScratch
+                    useCleanMask = true
                     maskSum = cleanSum
                 } else {
-                    maskToUse = state.baseMaskScratch
+                    useCleanMask = false
                     maskSum = baseSum
                     state.fallbackMaskCount += 1
                 }
             } else {
-                maskToUse = state.baseMaskScratch
+                useCleanMask = false
                 maskSum = baseSum
                 if baseSum < Float(minFramesForEmbedding) {
                     state.fallbackMaskCount += 1
@@ -1163,7 +1328,10 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
             }
 
             let resampleStart = maskPrepEnd
-            let resampledMask = WeightInterpolation.resample(maskToUse, to: weightFrameCount)
+            let resampledMask = WeightInterpolation.resample(
+                useCleanMask ? state.cleanMaskScratch : state.baseMaskScratch,
+                to: weightFrameCount
+            )
             let maskEnergy = VDSPOperations.sum(resampledMask)
             let resampleEnd = clock.now
             state.resampleDuration += resampleStart.duration(to: resampleEnd)
@@ -1172,6 +1340,55 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
                 continue
             }
 
+            // Allocate one uniquely-owned mask snapshot so `state.baseMaskScratch` and
+            // `state.cleanMaskScratch` remain unaliased across speaker/chunk iterations.
+            let ownedMask = Self.copyMask(
+                useCleanMask ? state.cleanMaskScratch : state.baseMaskScratch,
+                count: frameCount
+            )
+            let firstActive = ownedMask.firstIndex(where: { $0 > overlapThreshold }) ?? 0
+            let lastActive = ownedMask.lastIndex(where: { $0 > overlapThreshold }) ?? firstActive
+            let startTime = info.chunkOffsetSeconds + Double(firstActive) * info.frameDuration
+            let endTime = info.chunkOffsetSeconds + Double(lastActive + 1) * info.frameDuration
+
+            if splitExtractor != nil {
+                let resolution: PendingSplitSpeaker.Resolution
+                if let threshold = skipThreshold,
+                    let inFlightPending = state.inFlightSplitPool?.pendingBySpeaker[speakerIndex],
+                    maskCosineSimilarity(ownedMask, inFlightPending.mask) >= threshold
+                {
+                    resolution = .inFlightHit(poolIndex: inFlightPending.poolIndex)
+                    state.skippedEmbeddingCount += 1
+                } else if let threshold = skipThreshold,
+                    state.inFlightSplitPool?.pendingBySpeaker[speakerIndex] == nil,
+                    let cached = state.embeddingCache[speakerIndex],
+                    maskCosineSimilarity(ownedMask, cached.mask) >= threshold
+                {
+                    resolution = .cached(cached.embedding)
+                    state.skippedEmbeddingCount += 1
+                } else {
+                    let poolIndex = splitMissMasks.count
+                    splitMissMasks.append(resampledMask)
+                    splitPendingBySpeaker[speakerIndex] = (mask: ownedMask, poolIndex: poolIndex)
+                    resolution = .poolMiss(poolIndex: poolIndex)
+                }
+                splitSpeakers.append(
+                    PendingSplitSpeaker(
+                        chunkIndex: info.chunkIndex,
+                        speakerIndex: speakerIndex,
+                        ownedMask: ownedMask,
+                        maskSum: maskSum,
+                        firstActive: firstActive,
+                        lastActive: lastActive,
+                        startTime: startTime,
+                        endTime: endTime,
+                        resolution: resolution
+                    )
+                )
+                continue
+            }
+
+            // Monolithic backend path: sequential per-speaker evaluation.
             // Check if we can reuse a cached embedding instead of running the model.
             // Compares against the mask that PRODUCED the cached embedding (not a rolling
             // previous mask) to prevent drift: M1→M2→M3 each differ by 5%, but M3 vs M1
@@ -1179,25 +1396,17 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
             let embedding256: [Float]
             if let threshold = skipThreshold,
                 let cached = state.embeddingCache[speakerIndex],
-                maskCosineSimilarity(maskToUse, cached.mask) >= threshold
+                maskCosineSimilarity(ownedMask, cached.mask) >= threshold
             {
                 embedding256 = cached.embedding
                 state.skippedEmbeddingCount += 1
             } else {
                 let embeddingStart = resampleEnd
-                if let splitExtractor {
-                    if !chunkBackbonePacked {
-                        try splitExtractor.runBackboneAndPack(fbankFeatures)
-                        chunkBackbonePacked = true
-                    }
-                    embedding256 = splitExtractor.poolPacked(mask: resampledMask)
-                } else {
-                    let weightsArray = try prepareWeightsInput(weights: resampledMask)
-                    embedding256 = try runEmbeddingModel(
-                        fbankFeatures: fbankFeatures,
-                        weightsArray: weightsArray
-                    )
-                }
+                let weightsArray = try prepareWeightsInput(weights: resampledMask)
+                embedding256 = try runEmbeddingModel(
+                    fbankFeatures: fbankFeatures,
+                    weightsArray: weightsArray
+                )
                 let embeddingEnd = clock.now
                 state.embeddingDuration += embeddingStart.duration(to: embeddingEnd)
 
@@ -1209,36 +1418,96 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
                 // but not vice versa — so we may miss some valid skips, never reuse wrongly.
                 if skipThreshold != nil {
                     state.embeddingCache[speakerIndex] = CachedSpeakerEmbedding(
-                        mask: maskToUse, embedding: embedding256)
+                        mask: ownedMask, embedding: embedding256)
                 }
             }
 
-            let firstActive = maskToUse.firstIndex(where: { $0 > overlapThreshold }) ?? 0
-            let lastActive = maskToUse.lastIndex(where: { $0 > overlapThreshold }) ?? firstActive
-            let startTime = info.chunkOffsetSeconds + Double(firstActive) * info.frameDuration
-            let endTime = info.chunkOffsetSeconds + Double(lastActive + 1) * info.frameDuration
-
-            state.processedMasks += 1
-            state.accumulatedMaskFrames += Double(maskSum)
-
-            state.pendingEmbeddings.append(embedding256)
-            state.pendingMetadata.append(
-                OfflineEmbeddingPending(
-                    chunkIndex: info.chunkIndex,
-                    speakerIndex: speakerIndex,
-                    startFrame: firstActive,
-                    endFrame: lastActive,
-                    frameWeights: maskToUse,
-                    startTime: startTime,
-                    endTime: endTime,
-                    embedding256: embedding256
-                )
+            try await appendCommittedSpeaker(
+                chunkIndex: info.chunkIndex,
+                speakerIndex: speakerIndex,
+                ownedMask: ownedMask,
+                maskSum: maskSum,
+                firstActive: firstActive,
+                lastActive: lastActive,
+                startTime: startTime,
+                endTime: endTime,
+                embedding256: embedding256,
+                maxPLDABatch: maxPLDABatch,
+                clock: clock,
+                state: &state
             )
+        }
 
-            if state.pendingEmbeddings.count == maxPLDABatch {
-                try await flushPending(clock: clock, state: &state)
+        guard let splitExtractor, !splitSpeakers.isEmpty else {
+            return
+        }
+
+        if splitMissMasks.isEmpty {
+            let previousPooled = try await drainInFlightSplitPool(
+                clock: clock,
+                maxPLDABatch: maxPLDABatch,
+                skipThreshold: skipThreshold,
+                state: &state
+            )
+            for speaker in splitSpeakers {
+                let embedding256: [Float]
+                switch speaker.resolution {
+                case .cached(let cachedEmbedding):
+                    embedding256 = cachedEmbedding
+                case .inFlightHit(let poolIndex):
+                    embedding256 = previousPooled[poolIndex]
+                case .poolMiss:
+                    preconditionFailure("Unexpected poolMiss when splitMissMasks is empty")
+                }
+                try await appendCommittedSpeaker(
+                    chunkIndex: speaker.chunkIndex,
+                    speakerIndex: speaker.speakerIndex,
+                    ownedMask: speaker.ownedMask,
+                    maskSum: speaker.maskSum,
+                    firstActive: speaker.firstActive,
+                    lastActive: speaker.lastActive,
+                    startTime: speaker.startTime,
+                    endTime: speaker.endTime,
+                    embedding256: embedding256,
+                    maxPLDABatch: maxPLDABatch,
+                    clock: clock,
+                    state: &state
+                )
+            }
+            return
+        }
+
+        // Run ANE backbone for chunk N into `splitWriteSlot` while any previous chunk's
+        // CPU host pooling runs concurrently on the opposite `packedH` slot.
+        let backboneStart = clock.now
+        try splitExtractor.runBackboneAndPack(fbankFeatures, slot: state.splitWriteSlot)
+        state.embeddingDuration += backboneStart.duration(to: clock.now)
+
+        let previousPooled = try await drainInFlightSplitPool(
+            clock: clock,
+            maxPLDABatch: maxPLDABatch,
+            skipThreshold: skipThreshold,
+            state: &state
+        )
+
+        var resolvedSpeakers = splitSpeakers
+        for idx in resolvedSpeakers.indices {
+            if case .inFlightHit(let poolIndex) = resolvedSpeakers[idx].resolution {
+                resolvedSpeakers[idx].resolution = .cached(previousPooled[poolIndex])
             }
         }
+
+        let pooler = splitExtractor.hostPooler(slot: state.splitWriteSlot)
+        let masksToPool = splitMissMasks
+        let poolTask = Task(priority: .userInitiated) {
+            pooler.pool(masks: masksToPool)
+        }
+        state.inFlightSplitPool = InFlightSplitPool(
+            speakers: resolvedSpeakers,
+            pendingBySpeaker: splitPendingBySpeaker,
+            poolTask: poolTask
+        )
+        state.splitWriteSlot = 1 - state.splitWriteSlot
     }
 
     private func runFbankModel(

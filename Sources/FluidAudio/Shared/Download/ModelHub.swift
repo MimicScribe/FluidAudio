@@ -149,7 +149,8 @@ public enum ModelHub {
                 return try await loadModelsOnce(
                     repo, modelNames: modelNames,
                     directory: directory, computeUnits: computeUnits, variant: variant,
-                    config: config, progressHandler: progressHandler)
+                    config: config, progressHandler: progressHandler,
+                    minPartialAgeSeconds: purged ? ModelCache.defaultOrphanPartialMinAge : 0)
             } catch let retryError {
                 if offlineMode || RetryPolicy.isCancellation(retryError)
                     || RetryPolicy.isRetryable(retryError)
@@ -309,8 +310,14 @@ public enum ModelHub {
         let additionalModelNames = requiredFiles.subtracting(
             ModelNames.getRequiredModelNames(for: repo, variant: variant))
 
-        func ensureCacheComplete() async throws {
-            let incomplete = ModelCache.incompleteFiles(at: repoPath, requiredFiles: requiredFiles)
+        func ensureCacheComplete(
+            minPartialAgeSeconds: TimeInterval = ModelCache.defaultOrphanPartialMinAge
+        ) async throws {
+            let incomplete = ModelCache.incompleteFiles(
+                at: repoPath,
+                requiredFiles: requiredFiles,
+                minPartialAgeSeconds: minPartialAgeSeconds
+            )
             if incomplete.isEmpty {
                 logger.info("Found \(repo.folderName) locally, no download needed")
                 return
@@ -367,7 +374,9 @@ public enum ModelHub {
             }
 
             do {
-                try await ensureCacheComplete()
+                try await ensureCacheComplete(
+                    minPartialAgeSeconds: purged ? ModelCache.defaultOrphanPartialMinAge : 0
+                )
                 return try await load()
             } catch let retryError {
                 if offlineMode || RetryPolicy.isCancellation(retryError)
@@ -410,7 +419,8 @@ public enum ModelHub {
         computeUnits: MLComputeUnits = .cpuAndNeuralEngine,
         variant: String? = nil,
         config: DownloadConfig = .default,
-        progressHandler: ProgressHandler? = nil
+        progressHandler: ProgressHandler? = nil,
+        minPartialAgeSeconds: TimeInterval = ModelCache.defaultOrphanPartialMinAge
     ) async throws -> [String: MLModel] {
         await SystemInfo.logOnce(using: logger)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -426,7 +436,11 @@ public enum ModelHub {
         let effectiveModels = requiredModels.union(extraModelNames)
         let reporter = ProgressReporter(handler: progressHandler, downloadPhaseWeight: 0.5)
 
-        let incomplete = ModelCache.incompleteFiles(at: repoPath, requiredFiles: effectiveModels)
+        let incomplete = ModelCache.incompleteFiles(
+            at: repoPath,
+            requiredFiles: effectiveModels,
+            minPartialAgeSeconds: minPartialAgeSeconds
+        )
         if !incomplete.isEmpty {
             // In offline mode surface a typed error listing the
             // missing or incomplete files instead of attempting a HuggingFace fetch.

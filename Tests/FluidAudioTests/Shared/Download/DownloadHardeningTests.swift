@@ -131,7 +131,7 @@ final class DownloadHardeningTests: XCTestCase {
         let weightsDir = bundle.appendingPathComponent("weights")
         try weightBody.write(to: weightsDir.appendingPathComponent("weight.bin"))
 
-        // 1. Fresh (< 600s) `.partial` file must NOT fail validateCompiledModelLayout.
+        // 1. Fresh (< 600s) `.partial` file must NOT fail validateCompiledModelLayout or incompleteFiles.
         let freshPartial = weightsDir.appendingPathComponent("concurrent.bin.partial")
         try Data("in-flight-other-process".utf8).write(to: freshPartial)
         let freshDate = now.addingTimeInterval(-30)
@@ -139,6 +139,11 @@ final class DownloadHardeningTests: XCTestCase {
         XCTAssertNoThrow(
             try ModelCache.validateCompiledModelLayout(
                 at: bundle, name: modelName, minPartialAgeSeconds: 600, now: now))
+        XCTAssertEqual(
+            ModelCache.incompleteFiles(
+                at: repoPath, requiredFiles: [modelName],
+                minPartialAgeSeconds: 600, now: now, activePartialURLs: []),
+            [])
 
         // 2. Stale (>= 600s) `.partial` file actively owned by an in-flight download must NOT fail.
         let staleDate = now.addingTimeInterval(-1200)
@@ -147,8 +152,13 @@ final class DownloadHardeningTests: XCTestCase {
             try ModelCache.validateCompiledModelLayout(
                 at: bundle, name: modelName, minPartialAgeSeconds: 600, now: now,
                 activePartialURLs: [freshPartial]))
+        XCTAssertEqual(
+            ModelCache.incompleteFiles(
+                at: repoPath, requiredFiles: [modelName],
+                minPartialAgeSeconds: 600, now: now, activePartialURLs: [freshPartial]),
+            [])
 
-        // 3. Stale (>= 600s) unowned `.partial` file MUST fail validateCompiledModelLayout.
+        // 3. Stale (>= 600s) unowned `.partial` file MUST fail validateCompiledModelLayout and incompleteFiles.
         XCTAssertThrowsError(
             try ModelCache.validateCompiledModelLayout(
                 at: bundle, name: modelName, minPartialAgeSeconds: 600, now: now,
@@ -157,6 +167,11 @@ final class DownloadHardeningTests: XCTestCase {
             let cocoa = error as? CocoaError
             XCTAssertEqual(cocoa?.code, .fileReadCorruptFile)
         }
+        XCTAssertEqual(
+            ModelCache.incompleteFiles(
+                at: repoPath, requiredFiles: [modelName],
+                minPartialAgeSeconds: 600, now: now, activePartialURLs: []),
+            [modelName])
 
         // 4. End-to-end ModelHub.loadWithRecovery: a fresh (< 600s) orphan `.partial`
         // preserved by sweepPartialDownloads must NOT cause validateCompiledModelLayout
@@ -241,23 +256,38 @@ final class DownloadHardeningTests: XCTestCase {
             XCTFail("expected DownloadError.modelMissing, got \(error)")
         }
 
-        // Non-empty coremldata.bin with a leftover .partial file must also be
-        // treated as incomplete by loadModelsOnce.
+        // Non-empty coremldata.bin with a stale unowned .partial file must also
+        // be treated as incomplete by loadModelsOnce.
         let bundle = repoPath.appendingPathComponent(modelName)
         try Data("x".utf8).write(to: bundle.appendingPathComponent("coremldata.bin"))
-        try Data("partial".utf8).write(
-            to: bundle.appendingPathComponent("weights/weight.bin.partial"))
+        let stalePartial = bundle.appendingPathComponent("weights/weight.bin.partial")
+        try Data("partial".utf8).write(to: stalePartial)
+        let staleDate = Date().addingTimeInterval(-(ModelCache.defaultOrphanPartialMinAge + 120))
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: stalePartial.path)
 
         do {
             _ = try await ModelHub.loadModels(
                 .vad, modelNames: [modelName], directory: baseDir)
-            XCTFail("expected DownloadError.modelMissing when .partial exists")
+            XCTFail("expected DownloadError.modelMissing when stale .partial exists")
         } catch let DownloadError.modelMissing(repo, missing) {
             XCTAssertEqual(repo, Repo.vad.folderName)
             XCTAssertEqual(missing, [modelName])
         } catch {
             XCTFail("expected DownloadError.modelMissing, got \(error)")
         }
+
+        // Fresh (< 600s) .partial alongside valid coremldata.bin must NOT throw
+        // DownloadError.modelMissing in offline mode.
+        try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: stalePartial.path)
+        let loadedOffline = try await ModelHub.loadWithRecovery(
+            .vad,
+            directory: baseDir,
+            requiredFiles: [modelName]
+        ) {
+            try ModelCache.validateCompiledModelLayout(at: bundle, name: modelName)
+            return "offline-ok"
+        }
+        XCTAssertEqual(loadedOffline, "offline-ok")
     }
 
     // MARK: - #1090: Resume interrupted downloads instead of purging
@@ -503,10 +533,12 @@ final class DownloadHardeningTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: staleValidator.path))
         XCTAssertTrue(HardeningStubURLProtocol.recordedRequests().isEmpty)
 
-        // Re-plant the leftover .partial/.etag and verify end-to-end ModelHub.loadWithRecovery
+        // Re-plant the stale leftover .partial/.etag and verify end-to-end ModelHub.loadWithRecovery
         // cleans it on .alreadyPresent and passes validateCompiledModelLayout cleanly.
         try Data("raced-partial".utf8).write(to: stalePartial)
         try "\"old\"".write(to: staleValidator, atomically: true, encoding: .utf8)
+        let staleDate = Date().addingTimeInterval(-(ModelCache.defaultOrphanPartialMinAge + 120))
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: stalePartial.path)
 
         let loaded = try await ModelHub.loadWithRecovery(
             .vad,

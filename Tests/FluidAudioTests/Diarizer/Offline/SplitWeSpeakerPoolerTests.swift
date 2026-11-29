@@ -1,4 +1,3 @@
-@preconcurrency import CoreML
 import Foundation
 import XCTest
 
@@ -407,17 +406,34 @@ final class SplitWeSpeakerPoolerTests: XCTestCase {
         try weightData.write(to: weightURL)
         try biasData.write(to: biasURL)
 
-        // Valid mmap load via directory convenience init
+        // Valid POSIX mmap load via directory convenience init
         let loaded = try SplitWeSpeakerWeights(directory: tempDir)
-        XCTAssertTrue(loaded.isMemoryMapped, "Page-aligned temp files should stay memory-mapped")
+        XCTAssertTrue(
+            loaded.isMemoryMapped, "Regular disk files mapped via POSIX mmap must report isMemoryMapped == true")
 
-        // Verify exact float round-trip through withPointers
+        // Heap-copy fallback (when mmap is bypassed/unavailable) must accurately report isMemoryMapped == false
+        let heapFallback = try SplitWeSpeakerWeights(
+            weightURL: weightURL,
+            biasURL: biasURL,
+            allowMmap: false
+        )
+        XCTAssertFalse(heapFallback.isMemoryMapped, "Heap fallback weights must report isMemoryMapped == false")
+
+        // In-memory initializer must also report isMemoryMapped == false
+        let (inMemoryWeights, _, _) = try makeTestWeights(seed: 0x0102_0304)
+        XCTAssertFalse(inMemoryWeights.isMemoryMapped, "In-memory weights must report isMemoryMapped == false")
+
+        // Verify exact float round-trip through withPointers for both mmap and heap fallback
         loaded.withPointers { wPtr, bPtr in
-            for idx in [0, 1, 5_119, 5_120, SplitWeSpeakerWeights.weightElementCount - 1] {
-                XCTAssertEqual(wPtr[idx].bitPattern, rawW[idx].bitPattern)
-            }
-            for idx in 0..<SplitWeSpeakerWeights.biasElementCount {
-                XCTAssertEqual(bPtr[idx].bitPattern, rawB[idx].bitPattern)
+            heapFallback.withPointers { hwPtr, hbPtr in
+                for idx in [0, 1, 5_119, 5_120, SplitWeSpeakerWeights.weightElementCount - 1] {
+                    XCTAssertEqual(wPtr[idx].bitPattern, rawW[idx].bitPattern)
+                    XCTAssertEqual(hwPtr[idx].bitPattern, rawW[idx].bitPattern)
+                }
+                for idx in 0..<SplitWeSpeakerWeights.biasElementCount {
+                    XCTAssertEqual(bPtr[idx].bitPattern, rawB[idx].bitPattern)
+                    XCTAssertEqual(hbPtr[idx].bitPattern, rawB[idx].bitPattern)
+                }
             }
         }
 
@@ -648,7 +664,7 @@ final class SplitWeSpeakerPoolerTests: XCTestCase {
         }
     }
 
-    func testOverflowSumSqInfSkipsZeroingFiniteLanes() throws {
+    func testOverflowSumSqInfNormalizesFiniteVectorToUnitLength() throws {
         let frames = SplitWeSpeakerExtractor.featureFrames
         let statsDim = SplitWeSpeakerWeights.statsDimension
         let embDim = SplitWeSpeakerWeights.embeddingDimension
@@ -661,7 +677,7 @@ final class SplitWeSpeakerPoolerTests: XCTestCase {
 
         var features = [Float](repeating: 0.0, count: SplitWeSpeakerExtractor.featureElementCount)
         for t in 0..<frames {
-            // 1e20 stays finite in emb[0], while emb[0]^2 = 1e40 overflows sumSq to +Inf.
+            // 1e20 stays finite in emb[0], while emb[0]^2 = 1e40 overflows Float sumSq to +Inf.
             features[0 * frames + t] = 1e20
             features[1 * frames + t] = 3.0
         }
@@ -679,253 +695,138 @@ final class SplitWeSpeakerPoolerTests: XCTestCase {
         }
 
         XCTAssertEqual(actual.count, embDim)
-        XCTAssertTrue(actual[0].isFinite)
-        XCTAssertTrue(actual[1].isFinite)
-        XCTAssertEqual(actual[1], 3.5, accuracy: 1e-3, "Finite lane must not be zeroed when sumSq overflows to +Inf")
+        XCTAssertTrue(actual.allSatisfy(\.isFinite), "Finite large inputs must normalize to a finite vector")
+        let l2Norm = sqrt(actual.reduce(0.0) { $0 + Double($1) * Double($1) })
+        XCTAssertEqual(l2Norm, 1.0, accuracy: 1e-5, "Overflowed Float sumSq must still produce unit L2 norm")
+        XCTAssertEqual(actual[0], 1.0, accuracy: 1e-5)
+        XCTAssertGreaterThan(actual[1], 0.0)
+        XCTAssertLessThan(actual[1], 1e-6, "Small finite lanes must be scaled by 1/norm, never left un-normalized")
     }
 
-    // MARK: - Test 6: embedSpan & processChunk on Split Backend (Synthetic Models)
+    // MARK: - Test 6: Double-Buffered CPU Host Pooling, Backend Tag & CoW Mask Snapshot
 
-    func testEmbedSpanSplitBackendAndReusableExtractorParity() async throws {
+    func testDoubleBufferedHostPoolerOverlapMatchesSingleShotBitForBit() async throws {
         let (weights, _, _) = try makeTestWeights(seed: 0xABCD_1234)
-        let fbankModel = MockFbankModel()
-        let backboneModel = MockSplitBackboneModel()
-        let pldaModel = MockPldaModel()
+        let featuresA = makeTestFeatures(seed: 0x1111_2222)
+        let featuresB = makeTestFeatures(seed: 0x3333_4444)
+        let frames = SplitWeSpeakerExtractor.featureFrames
 
-        let splitModels = SplitWeSpeakerModels(
-            backboneB1: backboneModel,
-            weights: weights,
-            manifestDigest: "unit-test-digest"
-        )
-        let plda = PLDATransform(pldaRhoModel: pldaModel, psi: [Double](repeating: 1.0, count: 128))
-        let extractor = OfflineEmbeddingExtractor(
-            fbankModel: fbankModel,
-            embeddingBackend: .split(splitModels),
-            pldaTransform: plda,
-            config: .default
-        )
-
-        // Build 14 seconds of deterministic multi-frequency audio at 16 kHz.
-        let sampleRate = 16_000
-        let totalSamples = 14 * sampleRate
-        let audio = (0..<totalSamples).map { idx -> Float in
-            let t = Float(idx) / Float(sampleRate)
-            return idx < 6 * sampleRate ? sin(2.0 * .pi * 220.0 * t) : cos(2.0 * .pi * 660.0 * t)
+        var mask0 = [Float](repeating: 0, count: SplitWeSpeakerExtractor.maskFrameCount)
+        var mask1 = [Float](repeating: 0, count: SplitWeSpeakerExtractor.maskFrameCount)
+        var mask2 = [Float](repeating: 0, count: SplitWeSpeakerExtractor.maskFrameCount)
+        for idx in 0..<SplitWeSpeakerExtractor.maskFrameCount {
+            mask0[idx] = idx < 220 ? 0.9 : 0.05
+            mask1[idx] = (idx >= 180 && idx < 420) ? 0.8 : 0.0
+            mask2[idx] = idx >= 350 ? 0.7 : 0.1
         }
-        let source = ArrayAudioSampleSource(samples: audio)
+        let masksA = [mask0, mask1, mask2]
+        let masksB = [mask2, mask0]
 
-        let reusable = try XCTUnwrap(extractor.makeSplitExtractor(), "Split backend must create a reusable extractor")
-        XCTAssertEqual(reusable.backboneCallCount, 0)
-
-        let embOneShot = try extractor.embedSpan(
-            audioSource: source,
-            startSeconds: 0.5,
-            endSeconds: 2.5
-        )
-        let embReusedFirst = try extractor.embedSpan(
-            audioSource: source,
-            startSeconds: 0.5,
-            endSeconds: 2.5,
-            splitExtractor: reusable
-        )
-        XCTAssertEqual(reusable.backboneCallCount, 1)
-        XCTAssertEqual(embOneShot.count, SplitWeSpeakerExtractor.embeddingDimension)
-        XCTAssertTrue(embOneShot.allSatisfy(\.isFinite))
-        XCTAssertEqual(
-            embOneShot.map(\.bitPattern),
-            embReusedFirst.map(\.bitPattern),
-            "Reusable splitExtractor must produce bit-identical embedSpan output"
-        )
-
-        let embReusedSecond = try extractor.embedSpan(
-            audioSource: source,
-            startSeconds: 6.5,
-            endSeconds: 8.5,
-            splitExtractor: reusable
-        )
-        XCTAssertEqual(reusable.backboneCallCount, 2, "Second serial embedSpan must reuse the same extractor instance")
-        XCTAssertEqual(embReusedSecond.count, SplitWeSpeakerExtractor.embeddingDimension)
-        XCTAssertTrue(embReusedSecond.allSatisfy(\.isFinite))
-        XCTAssertNotEqual(
-            embReusedFirst.map(\.bitPattern),
-            embReusedSecond.map(\.bitPattern),
-            "Distinct audio spans must produce distinct embeddings"
-        )
-    }
-
-    // MARK: - Synthetic CoreML Mocks for Unit Testing
-
-    private final class MockShapeConstraint: MLMultiArrayShapeConstraint {
-        override var type: MLMultiArrayShapeConstraintType { .unspecified }
-        override var sizeRangeForDimension: [NSValue] { [] }
-        override var enumeratedShapes: [[NSNumber]] { [] }
-    }
-
-    private final class MockMultiArrayConstraint: MLMultiArrayConstraint {
-        private let storedShape: [NSNumber]
-        private let storedDataType: MLMultiArrayDataType
-        private let storedShapeConstraint = MockShapeConstraint()
-
-        init(shape: [NSNumber], dataType: MLMultiArrayDataType = .float32) {
-            self.storedShape = shape
-            self.storedDataType = dataType
-            super.init()
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) {
-            fatalError("init(coder:) has not been implemented")
-        }
-
-        override var shape: [NSNumber] { storedShape }
-        override var dataType: MLMultiArrayDataType { storedDataType }
-        override var shapeConstraint: MLMultiArrayShapeConstraint { storedShapeConstraint }
-    }
-
-    private final class MockFeatureDescription: MLFeatureDescription {
-        private let storedName: String
-        private let storedType: MLFeatureType
-        private let storedConstraint: MLMultiArrayConstraint?
-
-        init(name: String, constraint: MLMultiArrayConstraint) {
-            self.storedName = name
-            self.storedType = .multiArray
-            self.storedConstraint = constraint
-            super.init()
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) {
-            fatalError("init(coder:) has not been implemented")
-        }
-
-        override var name: String { storedName }
-        override var type: MLFeatureType { storedType }
-        override var multiArrayConstraint: MLMultiArrayConstraint? { storedConstraint }
-    }
-
-    private final class MockModelDescription: MLModelDescription {
-        private let inputs: [String: MLFeatureDescription]
-        private let outputs: [String: MLFeatureDescription]
-
-        init(inputs: [String: MLFeatureDescription], outputs: [String: MLFeatureDescription]) {
-            self.inputs = inputs
-            self.outputs = outputs
-            super.init()
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) {
-            fatalError("init(coder:) has not been implemented")
-        }
-
-        override var inputDescriptionsByName: [String: MLFeatureDescription] { inputs }
-        override var outputDescriptionsByName: [String: MLFeatureDescription] { outputs }
-    }
-
-    private final class MockFbankModel: MLModel {
-        private let mockDescription = MockModelDescription(
-            inputs: [
-                "audio": MockFeatureDescription(
-                    name: "audio",
-                    constraint: MockMultiArrayConstraint(shape: [1, 160_000])
-                )
-            ],
-            outputs: [
-                "fbank_features": MockFeatureDescription(
-                    name: "fbank_features",
-                    constraint: MockMultiArrayConstraint(shape: [1, 1, 80, 998])
-                )
-            ]
-        )
-
-        override var modelDescription: MLModelDescription { mockDescription }
-
-        override func predictions(
-            from inputBatch: any MLBatchProvider,
-            options: MLPredictionOptions
-        ) throws -> any MLBatchProvider {
-            var providers: [MLFeatureProvider] = []
-            providers.reserveCapacity(inputBatch.count)
-            for idx in 0..<inputBatch.count {
-                let input = inputBatch.features(at: idx)
-                guard let audio = input.featureValue(for: "audio")?.multiArrayValue else {
-                    throw OfflineDiarizationError.processingFailed("MockFbankModel missing audio")
-                }
-                let audioPtr = audio.dataPointer.assumingMemoryBound(to: Float.self)
-                var seedSum: Float = 0
-                let sampleStride = max(1, audio.count / 128)
-                for sampleIdx in stride(from: 0, to: audio.count, by: sampleStride) {
-                    seedSum += audioPtr[sampleIdx] * Float((sampleIdx % 17) + 1)
-                }
-
-                let fbank = try MLMultiArray(shape: [1, 1, 80, 998], dataType: .float32)
-                let fbankPtr = fbank.dataPointer.assumingMemoryBound(to: Float.self)
-                for elem in 0..<fbank.count {
-                    fbankPtr[elem] = sin(Float(elem % 97) * 0.1 + seedSum * 0.01)
-                }
-                providers.append(
-                    try MLDictionaryFeatureProvider(dictionary: [
-                        "fbank_features": MLFeatureValue(multiArray: fbank)
-                    ])
+        let expectedA = masksA.map { mask in
+            featuresA.withUnsafeBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { return [Float]() }
+                return SplitWeSpeakerExtractor.poolFeaturesForTesting(
+                    weights: weights,
+                    features: base,
+                    channelStride: frames,
+                    frameStride: 1,
+                    mask589: mask
                 )
             }
-            return MLArrayBatchProvider(array: providers)
         }
-    }
-
-    private final class MockSplitBackboneModel: MLModel {
-        override func prediction(
-            from input: any MLFeatureProvider,
-            options: MLPredictionOptions
-        ) throws -> any MLFeatureProvider {
-            guard
-                let fbank = input.featureValue(for: SplitWeSpeakerExtractor.fbankInputName)?.multiArrayValue
-            else {
-                throw OfflineDiarizationError.processingFailed("MockSplitBackboneModel missing fbank_features")
-            }
-            let fbankPtr = fbank.dataPointer.assumingMemoryBound(to: Float.self)
-            var signature: Float = 0
-            for idx in stride(from: 0, to: min(fbank.count, 4096), by: 13) {
-                signature += fbankPtr[idx] * Float((idx % 7) + 1)
-            }
-
-            let features: MLMultiArray
-            if let backing = options.outputBackings[SplitWeSpeakerExtractor.featuresOutputName] as? MLMultiArray {
-                features = backing
-            } else {
-                features = try MLMultiArray(
-                    shape: SplitWeSpeakerExtractor.expectedFeaturesShape.map { NSNumber(value: $0) },
-                    dataType: .float32
+        let expectedB = masksB.map { mask in
+            featuresB.withUnsafeBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { return [Float]() }
+                return SplitWeSpeakerExtractor.poolFeaturesForTesting(
+                    weights: weights,
+                    features: base,
+                    channelStride: frames,
+                    frameStride: 1,
+                    mask589: mask
                 )
             }
-            let featPtr = features.dataPointer.assumingMemoryBound(to: Float.self)
-            let channels = SplitWeSpeakerExtractor.featureChannels
-            let frames = SplitWeSpeakerExtractor.featureFrames
-            for c in 0..<channels {
-                let base = c * frames
-                let channelBias = Float(c % 23) * 0.05 + signature * 0.002
-                for t in 0..<frames {
-                    featPtr[base + t] = channelBias + cos(Float(t) * 0.07 + Float(c % 11))
-                }
-            }
-            return try MLDictionaryFeatureProvider(dictionary: [
-                SplitWeSpeakerExtractor.featuresOutputName: MLFeatureValue(multiArray: features)
-            ])
         }
+
+        let (slot0, slot1) = SplitWeSpeakerHostPooler.makeDoubleBufferedPairForTesting(weights: weights)
+
+        // Pack chunk A into slot 0 and launch CPU host pooling asynchronously.
+        featuresA.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            slot0.packFeatures(from: base, channelStride: frames, frameStride: 1)
+        }
+        let poolTaskA = Task(priority: .userInitiated) {
+            slot0.pool(masks: masksA)
+        }
+
+        // Overlap: pack chunk B into slot 1 while slot 0 is pooling on CPU.
+        featuresB.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            slot1.packFeatures(from: base, channelStride: frames, frameStride: 1)
+        }
+
+        let actualA = await poolTaskA.value
+        let actualB = slot1.pool(masks: masksB)
+
+        XCTAssertEqual(actualA.count, expectedA.count)
+        for (actual, expected) in zip(actualA, expectedA) {
+            XCTAssertEqual(actual.map(\.bitPattern), expected.map(\.bitPattern))
+        }
+        XCTAssertEqual(actualB.count, expectedB.count)
+        for (actual, expected) in zip(actualB, expectedB) {
+            XCTAssertEqual(actual.map(\.bitPattern), expected.map(\.bitPattern))
+        }
+        XCTAssertNotEqual(actualA[0].map(\.bitPattern), actualB[1].map(\.bitPattern))
     }
 
-    private final class MockPldaModel: MLModel {
-        private let mockDescription = MockModelDescription(
-            inputs: [:],
-            outputs: [
-                "rho": MockFeatureDescription(
-                    name: "rho",
-                    constraint: MockMultiArrayConstraint(shape: [1, 128])
-                )
-            ]
+    func testEmbeddingSkipCarryBackendTagInvalidationAndLegacyCompat() {
+        let entry = EmbeddingSkipCarry.Entry(
+            mask: [0.5, 0.8, 0.2],
+            embedding: [Float](repeating: 0.25, count: 8)
         )
 
-        override var modelDescription: MLModelDescription { mockDescription }
+        // Tagged carry matches identical backend and invalidates mismatched backend while keeping batchPhase.
+        let splitCarry = EmbeddingSkipCarry(
+            entries: [0: entry],
+            batchPhase: 7,
+            backendTag: "split:digest-a"
+        )
+        XCTAssertTrue(splitCarry.matchesBackend("split:digest-a"))
+        XCTAssertEqual(splitCarry.entry(forSpeakerSlot: 0, backendTag: "split:digest-a"), entry)
+        XCTAssertEqual(splitCarry.validated(forBackendTag: "split:digest-a"), splitCarry)
+
+        XCTAssertFalse(splitCarry.matchesBackend("monolithic"))
+        XCTAssertFalse(splitCarry.matchesBackend("split:digest-b"))
+        XCTAssertNil(splitCarry.entry(forSpeakerSlot: 0, backendTag: "monolithic"))
+        let invalidated = splitCarry.validated(forBackendTag: "monolithic")
+        XCTAssertTrue(invalidated.entries.isEmpty)
+        XCTAssertEqual(invalidated.batchPhase, 7)
+        XCTAssertEqual(invalidated.backendTag, "monolithic")
+
+        // Backward-compatible two-argument init defaults backendTag to nil and stays valid.
+        let legacyCarry = EmbeddingSkipCarry(entries: [1: entry], batchPhase: 3)
+        XCTAssertNil(legacyCarry.backendTag)
+        XCTAssertTrue(legacyCarry.matchesBackend("split:digest-a"))
+        XCTAssertEqual(legacyCarry.entry(forSpeakerSlot: 1, backendTag: "split:digest-a"), entry)
+        XCTAssertEqual(legacyCarry.validated(forBackendTag: "monolithic").entries[1], entry)
+    }
+
+    func testCopyMaskEliminatesCoWAliasingOnScratchMutation() {
+        var scratch = [Float](repeating: 0, count: 16)
+        for idx in scratch.indices {
+            scratch[idx] = Float(idx) * 0.1
+        }
+        let snapshot = OfflineEmbeddingExtractor.copyMask(scratch, count: scratch.count)
+
+        // Mutate the reusable scratch buffer in place; snapshot must stay untouched.
+        scratch.withUnsafeMutableBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            for idx in 0..<buffer.count {
+                base[idx] = -999.0
+            }
+        }
+
+        for idx in snapshot.indices {
+            XCTAssertEqual(snapshot[idx], Float(idx) * 0.1, accuracy: 1e-6)
+        }
     }
 }

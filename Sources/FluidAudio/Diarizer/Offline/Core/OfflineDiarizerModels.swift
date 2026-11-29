@@ -6,6 +6,16 @@ import OSLog
 public enum EmbeddingBackend: Sendable {
     case monolithic(MLModel)
     case split(SplitWeSpeakerModels)
+
+    /// Stable backend identity tag used to prevent cross-backend `EmbeddingSkipCarry` reuse.
+    public var skipCarryBackendTag: String {
+        switch self {
+        case .monolithic:
+            return "monolithic"
+        case .split(let splitModels):
+            return "split:\(splitModels.manifestDigest)"
+        }
+    }
 }
 
 @available(macOS 14.0, iOS 17.0, *)

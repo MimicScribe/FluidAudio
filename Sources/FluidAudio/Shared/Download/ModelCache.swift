@@ -161,40 +161,78 @@ enum ModelCache {
     /// The subset of `requiredFiles` that is missing or not load-ready under
     /// `repoPath`, sorted for stable error reporting. Compiled bundles
     /// (`.mlmodelc`) must pass `validateCompiledModelLayout` (which checks
-    /// directory shape and non-empty `coremldata.bin`) and have no `*.partial`
-    /// download staging files; plain files must exist.
-    ///
-    /// This is the cache-validity check behind `ModelHub.loadModels` and
-    /// `ModelHub.loadWithRecovery`.
-    /// A bare directory-existence check passes for a bundle whose download
-    /// was interrupted mid-weights — leaving `weights/weight.bin.partial`
-    /// and no root `coremldata.bin` — which then fails every subsequent
-    /// `MLModel.load` while the downloader believes the cache is warm
-    /// (issue #819, #1150). This check reports such a bundle as incomplete so
-    /// the downloader re-runs and resumes the partial file.
-    static func incompleteFiles(at repoPath: URL, requiredFiles: Set<String>) -> [String] {
+    /// directory shape, non-empty `coremldata.bin`, and absence of stale
+    /// unowned `*.partial` download staging files); non-`.mlmodelc`
+    /// directories and plain files tolerate active (`activePartialURLs`) or
+    /// fresh (`< minPartialAgeSeconds`) `.partial` files using the same rules
+    /// as `validateCompiledModelLayout` and `sweepPartialDownloads`.
+    static func incompleteFiles(
+        at repoPath: URL,
+        requiredFiles: Set<String>,
+        minPartialAgeSeconds: TimeInterval = defaultOrphanPartialMinAge,
+        now: Date = Date(),
+        activePartialURLs: Set<URL>? = nil
+    ) -> [String] {
         let fm = FileManager.default
+        let activeSet: Set<URL> =
+            if let activePartialURLs {
+                Set(activePartialURLs.map(\.standardizedFileURL))
+            } else {
+                FileDownloader.activePartialDownloadURLs()
+            }
         return requiredFiles.filter { file in
             let path = repoPath.appendingPathComponent(file)
             if file.hasSuffix(".mlmodelc") {
-                return (try? validateCompiledModelLayout(at: path, name: file)) == nil
-                    || containsPartialDownload(at: path)
+                return
+                    (try? validateCompiledModelLayout(
+                        at: path,
+                        name: file,
+                        minPartialAgeSeconds: minPartialAgeSeconds,
+                        now: now,
+                        activePartialURLs: activeSet
+                    )) == nil
             }
             var isDirectory: ObjCBool = false
             guard fm.fileExists(atPath: path.path, isDirectory: &isDirectory) else {
                 return true
             }
             if isDirectory.boolValue {
-                return containsPartialDownload(at: path)
+                return containsStalePartialDownload(
+                    at: path,
+                    minAgeSeconds: minPartialAgeSeconds,
+                    now: now,
+                    activePartialURLs: activeSet
+                )
             }
-            return fm.fileExists(atPath: path.appendingPathExtension("partial").path)
+            let partial = path.appendingPathExtension("partial")
+            guard fm.fileExists(atPath: partial.path) else {
+                return false
+            }
+            return isStagingFileEligibleForSweep(
+                partial,
+                activeSet: activeSet,
+                minAgeSeconds: minPartialAgeSeconds,
+                now: now
+            )
         }.sorted()
     }
 
     /// `true` when every file in `requiredFiles` is present and load-ready
-    /// under `repoPath` — see `incompleteFiles(at:requiredFiles:)`.
-    static func isCacheComplete(at repoPath: URL, requiredFiles: Set<String>) -> Bool {
-        incompleteFiles(at: repoPath, requiredFiles: requiredFiles).isEmpty
+    /// under `repoPath` — see `incompleteFiles(at:requiredFiles:minPartialAgeSeconds:now:activePartialURLs:)`.
+    static func isCacheComplete(
+        at repoPath: URL,
+        requiredFiles: Set<String>,
+        minPartialAgeSeconds: TimeInterval = defaultOrphanPartialMinAge,
+        now: Date = Date(),
+        activePartialURLs: Set<URL>? = nil
+    ) -> Bool {
+        incompleteFiles(
+            at: repoPath,
+            requiredFiles: requiredFiles,
+            minPartialAgeSeconds: minPartialAgeSeconds,
+            now: now,
+            activePartialURLs: activePartialURLs
+        ).isEmpty
     }
 
     /// `true` when any `*.partial` staging file from an interrupted

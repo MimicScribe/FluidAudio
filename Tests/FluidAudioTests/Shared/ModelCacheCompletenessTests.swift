@@ -69,12 +69,67 @@ final class ModelCacheCompletenessTests: XCTestCase {
 
     func testBundleWithPartialWeightsButValidLayoutIsIncomplete() throws {
         // coremldata.bin downloaded before the weights were interrupted:
-        // layout validation alone passes, the partial marker must fail it.
+        // layout validation alone passes, and a stale unowned partial marker must fail it.
         try makeBundle("encoder.mlmodelc", coremldata: true, partialWeights: true)
+        let partialPath = repoPath.appendingPathComponent("encoder.mlmodelc/weights/weight.bin.partial")
+        let staleDate = Date().addingTimeInterval(-(ModelCache.defaultOrphanPartialMinAge + 120))
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: partialPath.path)
 
         XCTAssertEqual(
             ModelCache.incompleteFiles(at: repoPath, requiredFiles: ["encoder.mlmodelc"]),
             ["encoder.mlmodelc"])
+    }
+
+    func testIncompleteFilesToleratesFreshAndActivePartialDownloads() throws {
+        // Fresh (< 600s) .partial files alongside valid layouts must NOT mark
+        // bundles, directories, or plain files as incomplete.
+        try makeBundle("encoder.mlmodelc", coremldata: true, partialWeights: true)
+        let bundlePartial = repoPath.appendingPathComponent("encoder.mlmodelc/weights/weight.bin.partial")
+
+        let extraDir = repoPath.appendingPathComponent("tokenizer")
+        try FileManager.default.createDirectory(at: extraDir, withIntermediateDirectories: true)
+        try Data("tok".utf8).write(to: extraDir.appendingPathComponent("merges.txt"))
+        let dirPartial = extraDir.appendingPathComponent("merges.txt.partial")
+        try Data("partial".utf8).write(to: dirPartial)
+
+        try makeFile("vocab.json")
+        let filePartial = repoPath.appendingPathComponent("vocab.json.partial")
+        try Data("partial".utf8).write(to: filePartial)
+
+        let now = Date()
+        let freshDate = now.addingTimeInterval(-30)
+        for url in [bundlePartial, dirPartial, filePartial] {
+            try FileManager.default.setAttributes([.modificationDate: freshDate], ofItemAtPath: url.path)
+        }
+
+        let required: Set<String> = ["encoder.mlmodelc", "tokenizer", "vocab.json"]
+        XCTAssertEqual(
+            ModelCache.incompleteFiles(
+                at: repoPath, requiredFiles: required,
+                minPartialAgeSeconds: 600, now: now, activePartialURLs: []),
+            [])
+        XCTAssertTrue(
+            ModelCache.isCacheComplete(
+                at: repoPath, requiredFiles: required,
+                minPartialAgeSeconds: 600, now: now, activePartialURLs: []))
+
+        // Stale (>= 600s) .partial files actively owned by an in-flight download
+        // must also be tolerated, while unowned stale .partial files are flagged.
+        let staleDate = now.addingTimeInterval(-1200)
+        for url in [bundlePartial, dirPartial, filePartial] {
+            try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: url.path)
+        }
+        XCTAssertEqual(
+            ModelCache.incompleteFiles(
+                at: repoPath, requiredFiles: required,
+                minPartialAgeSeconds: 600, now: now,
+                activePartialURLs: [bundlePartial, dirPartial, filePartial]),
+            [])
+        XCTAssertEqual(
+            ModelCache.incompleteFiles(
+                at: repoPath, requiredFiles: required,
+                minPartialAgeSeconds: 600, now: now, activePartialURLs: []),
+            ["encoder.mlmodelc", "tokenizer", "vocab.json"])
     }
 
     func testMissingBundleAndMissingPlainFileAreIncomplete() throws {
