@@ -135,7 +135,8 @@ public enum ModelHub {
             let required = ModelNames.getRequiredModelNames(for: repo, variant: variant)
                 .union(modelNames)
 
-            if shouldPurgeOnLoadFailure(at: repoPath, requiredFiles: required) {
+            let purged = shouldPurgeOnLoadFailure(at: repoPath, requiredFiles: required)
+            if purged {
                 logger.info("Deleting cache and re-downloading…")
                 ModelCache.purgeCorruptedCache(at: repoPath)
             } else {
@@ -150,10 +151,36 @@ public enum ModelHub {
                     directory: directory, computeUnits: computeUnits, variant: variant,
                     config: config, progressHandler: progressHandler)
             } catch let retryError {
-                if !RetryPolicy.isCancellation(retryError) {
-                    await logLoadFailureSizeDiagnosis(
-                        repo, directory: directory, requiredFiles: required)
+                if offlineMode || RetryPolicy.isCancellation(retryError)
+                    || RetryPolicy.isRetryable(retryError)
+                {
+                    throw retryError
                 }
+
+                // If the previous attempt preserved the cache to resume and load
+                // still fails on the same bundle, fall back to a clean purge and
+                // re-download once instead of looping on corrupted on-disk state.
+                if !purged {
+                    logger.warning(
+                        "Load still failed after resuming incomplete cache: \(retryError.localizedDescription). Deleting cache and re-downloading…"
+                    )
+                    ModelCache.purgeCorruptedCache(at: repoPath)
+                    do {
+                        return try await loadModelsOnce(
+                            repo, modelNames: modelNames,
+                            directory: directory, computeUnits: computeUnits, variant: variant,
+                            config: config, progressHandler: progressHandler)
+                    } catch let finalError {
+                        if !RetryPolicy.isCancellation(finalError) {
+                            await logLoadFailureSizeDiagnosis(
+                                repo, directory: directory, requiredFiles: required)
+                        }
+                        throw finalError
+                    }
+                }
+
+                await logLoadFailureSizeDiagnosis(
+                    repo, directory: directory, requiredFiles: required)
                 throw retryError
             }
         }
@@ -161,12 +188,12 @@ public enum ModelHub {
 
     /// Whether a failed load should purge `repoPath` before retrying (#1090).
     /// Returns `false` when interrupted `.partial` staging files or incomplete
-    /// required files exist — preserving the cache so `FileDownloader` can
-    /// resume via HTTP `Range`/`If-Range` instead of wiping hundreds of MB.
-    /// Only returns `true` when every required file was complete on disk yet
-    /// loading still failed.
+    /// entries exist within `requiredFiles` — preserving the cache so
+    /// `FileDownloader` can resume via HTTP `Range`/`If-Range` instead of wiping
+    /// hundreds of MB. Unrelated `.partial` files outside `requiredFiles` (e.g.
+    /// optional bundles or sibling variants) do not block purging.
     static func shouldPurgeOnLoadFailure(at repoPath: URL, requiredFiles: Set<String>) -> Bool {
-        !ModelCache.containsPartialDownload(at: repoPath)
+        !ModelCache.containsPartialDownload(at: repoPath, requiredFiles: requiredFiles)
             && ModelCache.incompleteFiles(at: repoPath, requiredFiles: requiredFiles).isEmpty
     }
     /// Distinguish the two look-alike load-failure classes from the #819
@@ -329,7 +356,8 @@ public enum ModelHub {
             }
 
             logger.warning("First load failed: \(error.localizedDescription)")
-            if shouldPurgeOnLoadFailure(at: repoPath, requiredFiles: requiredFiles) {
+            let purged = shouldPurgeOnLoadFailure(at: repoPath, requiredFiles: requiredFiles)
+            if purged {
                 logger.info("Deleting cache and re-downloading…")
                 ModelCache.purgeCorruptedCache(at: repoPath)
             } else {
@@ -338,14 +366,38 @@ public enum ModelHub {
                 )
             }
 
-            try await ensureCacheComplete()
             do {
+                try await ensureCacheComplete()
                 return try await load()
             } catch let retryError {
-                if !RetryPolicy.isCancellation(retryError) {
-                    await logLoadFailureSizeDiagnosis(
-                        repo, directory: directory, requiredFiles: requiredFiles)
+                if offlineMode || RetryPolicy.isCancellation(retryError)
+                    || RetryPolicy.isRetryable(retryError)
+                {
+                    throw retryError
                 }
+
+                // If the previous attempt preserved the cache to resume and load
+                // still fails on the same bundle, fall back to a clean purge and
+                // re-download once instead of looping on corrupted on-disk state.
+                if !purged {
+                    logger.warning(
+                        "Load still failed after resuming incomplete cache: \(retryError.localizedDescription). Deleting cache and re-downloading…"
+                    )
+                    ModelCache.purgeCorruptedCache(at: repoPath)
+                    do {
+                        try await ensureCacheComplete()
+                        return try await load()
+                    } catch let finalError {
+                        if !RetryPolicy.isCancellation(finalError) {
+                            await logLoadFailureSizeDiagnosis(
+                                repo, directory: directory, requiredFiles: requiredFiles)
+                        }
+                        throw finalError
+                    }
+                }
+
+                await logLoadFailureSizeDiagnosis(
+                    repo, directory: directory, requiredFiles: requiredFiles)
                 throw retryError
             }
         }
@@ -579,6 +631,12 @@ public enum ModelHub {
                 totalBytes: totalBytes,
                 completedFiles: index + 1,
                 totalFiles: filesToDownload.count)
+        }
+
+        // Sweep any orphan .partial/.etag staging files inside the required
+        // bundles/files (e.g. from files renamed or removed upstream).
+        for model in requiredModels {
+            ModelCache.sweepPartialDownloads(at: repoPath.appendingPathComponent(model))
         }
 
         // Verify required models are present

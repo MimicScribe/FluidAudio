@@ -168,19 +168,27 @@ final class DownloadHardeningTests: XCTestCase {
             ModelHub.shouldPurgeOnLoadFailure(at: repoPath, requiredFiles: ["encoder.mlmodelc"]),
             "complete cache that fails load should be purged")
 
-        // Leftover `.partial` inside the bundle: preserve for HTTP Range resume.
+        // Leftover `.partial` inside the required bundle: preserve for HTTP Range resume.
         let partialInBundle = bundle.appendingPathComponent("weights/weight.bin.partial")
         try Data("partial".utf8).write(to: partialInBundle)
         XCTAssertFalse(
             ModelHub.shouldPurgeOnLoadFailure(at: repoPath, requiredFiles: ["encoder.mlmodelc"]))
         try FileManager.default.removeItem(at: partialInBundle)
 
-        // Leftover `.partial` elsewhere in repoPath: preserve for resume.
-        let partialInRepo = repoPath.appendingPathComponent("vocab.json.partial")
-        try Data("partial".utf8).write(to: partialInRepo)
+        // Leftover `.partial` for a required plain file: preserve for resume.
+        let vocabPartial = repoPath.appendingPathComponent("vocab.json.partial")
+        try Data("partial".utf8).write(to: vocabPartial)
         XCTAssertFalse(
-            ModelHub.shouldPurgeOnLoadFailure(at: repoPath, requiredFiles: ["encoder.mlmodelc"]))
-        try FileManager.default.removeItem(at: partialInRepo)
+            ModelHub.shouldPurgeOnLoadFailure(
+                at: repoPath, requiredFiles: ["encoder.mlmodelc", "vocab.json"]))
+
+        // Unrelated `.partial` outside requiredFiles (plain file or optional sibling
+        // bundle) must NOT block purging a corrupt required bundle.
+        _ = try makeBundle(in: repoPath, name: "optional_fp16.mlmodelc", partialWeight: true)
+        XCTAssertTrue(
+            ModelHub.shouldPurgeOnLoadFailure(at: repoPath, requiredFiles: ["encoder.mlmodelc"]),
+            "unrelated .partial outside requiredFiles must not block purge")
+        try FileManager.default.removeItem(at: vocabPartial)
 
         // 0-byte coremldata.bin: incomplete, preserve instead of wiping.
         try Data().write(to: bundle.appendingPathComponent("coremldata.bin"))
@@ -203,13 +211,17 @@ final class DownloadHardeningTests: XCTestCase {
         // Stub the HuggingFace tree and range-capable file endpoints for Repo.vad.
         let rootURL = try ModelRegistry.apiModels(Repo.vad.remotePath, "tree/main").absoluteString
         let bundleTreeURL = try ModelRegistry.apiModels(
-            Repo.vad.remotePath, "tree/main/\(modelName)").absoluteString
+            Repo.vad.remotePath, "tree/main/\(modelName)"
+        ).absoluteString
         let weightsTreeURL = try ModelRegistry.apiModels(
-            Repo.vad.remotePath, "tree/main/\(modelName)/weights").absoluteString
+            Repo.vad.remotePath, "tree/main/\(modelName)/weights"
+        ).absoluteString
         let coremldataURL = try ModelRegistry.resolveModel(
-            Repo.vad.remotePath, "\(modelName)/coremldata.bin").absoluteString
+            Repo.vad.remotePath, "\(modelName)/coremldata.bin"
+        ).absoluteString
         let weightURL = try ModelRegistry.resolveModel(
-            Repo.vad.remotePath, "\(modelName)/weights/weight.bin").absoluteString
+            Repo.vad.remotePath, "\(modelName)/weights/weight.bin"
+        ).absoluteString
 
         try HardeningStubURLProtocol.setTree(
             url: rootURL, items: [.directory(modelName)])
@@ -286,9 +298,11 @@ final class DownloadHardeningTests: XCTestCase {
 
         let rootURL = try ModelRegistry.apiModels(Repo.vad.remotePath, "tree/main").absoluteString
         let bundleTreeURL = try ModelRegistry.apiModels(
-            Repo.vad.remotePath, "tree/main/\(modelName)").absoluteString
+            Repo.vad.remotePath, "tree/main/\(modelName)"
+        ).absoluteString
         let coremldataURL = try ModelRegistry.resolveModel(
-            Repo.vad.remotePath, "\(modelName)/coremldata.bin").absoluteString
+            Repo.vad.remotePath, "\(modelName)/coremldata.bin"
+        ).absoluteString
 
         try HardeningStubURLProtocol.setTree(
             url: rootURL, items: [.directory(modelName)])
@@ -324,6 +338,314 @@ final class DownloadHardeningTests: XCTestCase {
         XCTAssertFalse(
             FileManager.default.fileExists(atPath: sentinel.path),
             "complete cache that fails load must still be purged and re-downloaded")
+    }
+
+    func testAlreadyPresentCleansLeftoverPartialAndLoadsCleanly() async throws {
+        let baseDir = try makeTempDir("already-present-partial-cleanup")
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+        let repoPath = baseDir.appendingPathComponent(Repo.vad.folderName)
+        let modelName = ModelNames.VAD.sileroVadFile
+
+        let coremldataBody = Data("COREMLDATA-OK".utf8)
+        let weightBody = Data("WEIGHT-COMPLETE".utf8)
+
+        let rootURL = try ModelRegistry.apiModels(Repo.vad.remotePath, "tree/main").absoluteString
+        let bundleTreeURL = try ModelRegistry.apiModels(
+            Repo.vad.remotePath, "tree/main/\(modelName)"
+        ).absoluteString
+        let weightsTreeURL = try ModelRegistry.apiModels(
+            Repo.vad.remotePath, "tree/main/\(modelName)/weights"
+        ).absoluteString
+        let coremldataURL = try ModelRegistry.resolveModel(
+            Repo.vad.remotePath, "\(modelName)/coremldata.bin"
+        ).absoluteString
+        let weightURL = try ModelRegistry.resolveModel(
+            Repo.vad.remotePath, "\(modelName)/weights/weight.bin"
+        ).absoluteString
+
+        try HardeningStubURLProtocol.setTree(url: rootURL, items: [.directory(modelName)])
+        try HardeningStubURLProtocol.setTree(
+            url: bundleTreeURL,
+            items: [
+                .file("\(modelName)/coremldata.bin", size: coremldataBody.count),
+                .directory("\(modelName)/weights"),
+            ])
+        try HardeningStubURLProtocol.setTree(
+            url: weightsTreeURL,
+            items: [.file("\(modelName)/weights/weight.bin", size: weightBody.count)])
+        HardeningStubURLProtocol.setFile(url: coremldataURL, body: coremldataBody, etag: "\"cm1\"")
+        HardeningStubURLProtocol.setFile(url: weightURL, body: weightBody, etag: "\"w1\"")
+
+        // Seed completed destination files PLUS a leftover raced .partial + .etag alongside weight.bin.
+        let bundle = try makeBundle(
+            in: repoPath, name: modelName, coremldataBytes: coremldataBody, partialWeight: false)
+        let weightDest = bundle.appendingPathComponent("weights/weight.bin")
+        try weightBody.write(to: weightDest)
+        let stalePartial = weightDest.appendingPathExtension("partial")
+        let staleValidator = FileDownloader.resumeValidatorURL(for: stalePartial)
+        try Data("raced-partial".utf8).write(to: stalePartial)
+        try "\"old\"".write(to: staleValidator, atomically: true, encoding: .utf8)
+
+        // Direct FileDownloader.ensure contract: .alreadyPresent cleans sibling .partial + .etag
+        // without issuing any network fetch.
+        let outcome = try await FileDownloader.ensure(
+            file: RemoteFile(path: "\(modelName)/weights/weight.bin", size: weightBody.count),
+            from: Repo.vad.remotePath,
+            at: weightDest,
+            recoveringBlockedPaths: true,
+            configuration: stubConfiguration
+        )
+        XCTAssertEqual(outcome, .alreadyPresent)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stalePartial.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleValidator.path))
+        XCTAssertTrue(HardeningStubURLProtocol.recordedRequests().isEmpty)
+
+        // Re-plant the leftover .partial/.etag and verify end-to-end ModelHub.loadWithRecovery
+        // cleans it on .alreadyPresent and passes validateCompiledModelLayout cleanly.
+        try Data("raced-partial".utf8).write(to: stalePartial)
+        try "\"old\"".write(to: staleValidator, atomically: true, encoding: .utf8)
+
+        let loaded = try await ModelHub.loadWithRecovery(
+            .vad,
+            directory: baseDir,
+            requiredFiles: [modelName],
+            configuration: stubConfiguration
+        ) {
+            try ModelCache.validateCompiledModelLayout(at: bundle, name: modelName)
+            return try Data(contentsOf: weightDest)
+        }
+
+        XCTAssertEqual(loaded, weightBody)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stalePartial.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleValidator.path))
+        let fileDownloads = HardeningStubURLProtocol.recordedRequests().filter {
+            $0.url?.absoluteString == weightURL || $0.url?.absoluteString == coremldataURL
+        }
+        XCTAssertTrue(
+            fileDownloads.isEmpty,
+            "completed files must resolve via .alreadyPresent without re-downloading")
+    }
+
+    func testUnrelatedPartialOutsideRequiredFilesDoesNotBlockPurgingCorruptBundle() async throws {
+        struct CorruptedModelFailure: Error {}
+
+        let baseDir = try makeTempDir("recovery-unrelated-partial")
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+        let repoPath = baseDir.appendingPathComponent(Repo.vad.folderName)
+        let modelName = ModelNames.VAD.sileroVadFile
+        let freshBody = Data("FRESH-COREMLDATA".utf8)
+
+        let rootURL = try ModelRegistry.apiModels(Repo.vad.remotePath, "tree/main").absoluteString
+        let bundleTreeURL = try ModelRegistry.apiModels(
+            Repo.vad.remotePath, "tree/main/\(modelName)"
+        ).absoluteString
+        let coremldataURL = try ModelRegistry.resolveModel(
+            Repo.vad.remotePath, "\(modelName)/coremldata.bin"
+        ).absoluteString
+
+        try HardeningStubURLProtocol.setTree(url: rootURL, items: [.directory(modelName)])
+        try HardeningStubURLProtocol.setTree(
+            url: bundleTreeURL,
+            items: [.file("\(modelName)/coremldata.bin", size: freshBody.count)])
+        HardeningStubURLProtocol.setFile(url: coremldataURL, body: freshBody, etag: "\"cm3\"")
+
+        // Required bundle is complete on disk (corrupt), while an UNRELATED optional
+        // variant and plain file in the same repo directory carry `.partial` files.
+        let bundle = try makeBundle(
+            in: repoPath, name: modelName, coremldataBytes: Data("CORRUPT".utf8))
+        _ = try makeBundle(in: repoPath, name: "optional_variant.mlmodelc", partialWeight: true)
+        try Data("partial".utf8).write(to: repoPath.appendingPathComponent("unrelated.json.partial"))
+        let sentinel = repoPath.appendingPathComponent("sentinel.txt")
+        try Data("wipe-me".utf8).write(to: sentinel)
+
+        let attempts = AttemptCounter()
+        let coremldataDest = bundle.appendingPathComponent("coremldata.bin")
+
+        let loaded = try await ModelHub.loadWithRecovery(
+            .vad,
+            directory: baseDir,
+            requiredFiles: [modelName],
+            configuration: stubConfiguration
+        ) {
+            if attempts.increment() == 1 {
+                throw CorruptedModelFailure()
+            }
+            return try Data(contentsOf: coremldataDest)
+        }
+
+        XCTAssertEqual(attempts.count, 2)
+        XCTAssertEqual(loaded, freshBody)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: sentinel.path),
+            "unrelated .partial outside requiredFiles must not block purging a corrupt required bundle"
+        )
+    }
+
+    func testOrphanPartialInsideRequiredBundleNotInManifestIsSweptCleanly() async throws {
+        let baseDir = try makeTempDir("orphan-partial-sweep")
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+        let repoPath = baseDir.appendingPathComponent(Repo.vad.folderName)
+        let modelName = ModelNames.VAD.sileroVadFile
+
+        let coremldataBody = Data("COREMLDATA-CURRENT".utf8)
+        let weightBody = Data("WEIGHT-CURRENT".utf8)
+
+        let rootURL = try ModelRegistry.apiModels(Repo.vad.remotePath, "tree/main").absoluteString
+        let bundleTreeURL = try ModelRegistry.apiModels(
+            Repo.vad.remotePath, "tree/main/\(modelName)"
+        ).absoluteString
+        let weightsTreeURL = try ModelRegistry.apiModels(
+            Repo.vad.remotePath, "tree/main/\(modelName)/weights"
+        ).absoluteString
+        let coremldataURL = try ModelRegistry.resolveModel(
+            Repo.vad.remotePath, "\(modelName)/coremldata.bin"
+        ).absoluteString
+        let weightURL = try ModelRegistry.resolveModel(
+            Repo.vad.remotePath, "\(modelName)/weights/weight.bin"
+        ).absoluteString
+
+        try HardeningStubURLProtocol.setTree(url: rootURL, items: [.directory(modelName)])
+        try HardeningStubURLProtocol.setTree(
+            url: bundleTreeURL,
+            items: [
+                .file("\(modelName)/coremldata.bin", size: coremldataBody.count),
+                .directory("\(modelName)/weights"),
+            ])
+        try HardeningStubURLProtocol.setTree(
+            url: weightsTreeURL,
+            items: [.file("\(modelName)/weights/weight.bin", size: weightBody.count)])
+        HardeningStubURLProtocol.setFile(url: coremldataURL, body: coremldataBody, etag: "\"cm1\"")
+        HardeningStubURLProtocol.setFile(url: weightURL, body: weightBody, etag: "\"w1\"")
+
+        // Seed a bundle with an orphan .partial/.etag whose filename was removed/renamed upstream.
+        let bundle = try makeBundle(
+            in: repoPath, name: modelName, coremldataBytes: coremldataBody, partialWeight: false)
+        let orphanPartial = bundle.appendingPathComponent("weights/removed_weight.bin.partial")
+        let orphanValidator = FileDownloader.resumeValidatorURL(for: orphanPartial)
+        try Data("orphan".utf8).write(to: orphanPartial)
+        try "\"stale\"".write(to: orphanValidator, atomically: true, encoding: .utf8)
+
+        let loaded = try await ModelHub.loadWithRecovery(
+            .vad,
+            directory: baseDir,
+            requiredFiles: [modelName],
+            configuration: stubConfiguration
+        ) {
+            try ModelCache.validateCompiledModelLayout(at: bundle, name: modelName)
+            return try Data(contentsOf: bundle.appendingPathComponent("coremldata.bin"))
+        }
+
+        XCTAssertEqual(loaded, coremldataBody)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: orphanPartial.path),
+            "orphan .partial not in manifest must be swept after download")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: orphanValidator.path),
+            "orphan .etag not in manifest must be swept after download")
+    }
+
+    func testLoadWithRecoveryFallsBackToPurgeWhenResumeStillFailsLoad() async throws {
+        struct CorruptedAfterResumeFailure: Error {}
+
+        let baseDir = try makeTempDir("recovery-resume-then-purge")
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+        let repoPath = baseDir.appendingPathComponent(Repo.vad.folderName)
+        let modelName = ModelNames.VAD.sileroVadFile
+
+        let freshCoremldata = Data("FRESH-COREMLDATA".utf8)
+        let weightBody = Data("WEIGHT-PAYLOAD-0123456789-ABCDEFGHIJ".utf8)
+        let splitOffset = 12
+
+        let rootURL = try ModelRegistry.apiModels(Repo.vad.remotePath, "tree/main").absoluteString
+        let bundleTreeURL = try ModelRegistry.apiModels(
+            Repo.vad.remotePath, "tree/main/\(modelName)"
+        ).absoluteString
+        let weightsTreeURL = try ModelRegistry.apiModels(
+            Repo.vad.remotePath, "tree/main/\(modelName)/weights"
+        ).absoluteString
+        let coremldataURL = try ModelRegistry.resolveModel(
+            Repo.vad.remotePath, "\(modelName)/coremldata.bin"
+        ).absoluteString
+        let weightURL = try ModelRegistry.resolveModel(
+            Repo.vad.remotePath, "\(modelName)/weights/weight.bin"
+        ).absoluteString
+
+        try HardeningStubURLProtocol.setTree(url: rootURL, items: [.directory(modelName)])
+        try HardeningStubURLProtocol.setTree(
+            url: bundleTreeURL,
+            items: [
+                .file("\(modelName)/coremldata.bin", size: freshCoremldata.count),
+                .directory("\(modelName)/weights"),
+            ])
+        try HardeningStubURLProtocol.setTree(
+            url: weightsTreeURL,
+            items: [.file("\(modelName)/weights/weight.bin", size: weightBody.count)])
+        HardeningStubURLProtocol.setFile(
+            url: coremldataURL, body: freshCoremldata, etag: "\"cm-fresh\"")
+        HardeningStubURLProtocol.setFile(url: weightURL, body: weightBody, etag: "\"w1\"")
+
+        // Seed corrupt coremldata.bin alongside a sentinel file.
+        let bundle = try makeBundle(
+            in: repoPath, name: modelName, coremldataBytes: Data("CORRUPT".utf8))
+        let sentinel = repoPath.appendingPathComponent("sentinel.txt")
+        try Data("present-until-purge".utf8).write(to: sentinel)
+
+        let weightDest = bundle.appendingPathComponent("weights/weight.bin")
+        let weightPartial = weightDest.appendingPathExtension("partial")
+        let weightValidator = FileDownloader.resumeValidatorURL(for: weightPartial)
+        let coremldataDest = bundle.appendingPathComponent("coremldata.bin")
+
+        let attempts = AttemptCounter()
+        let sentinelAliveOnAttempt2 = AttemptCounter()
+
+        let result = try await ModelHub.loadWithRecovery(
+            .vad,
+            directory: baseDir,
+            requiredFiles: [modelName],
+            configuration: stubConfiguration
+        ) {
+            let attempt = attempts.increment()
+            if attempt == 1 {
+                // First failure sees a resumable .partial -> recovery must try resuming first.
+                try? FileManager.default.removeItem(at: weightDest)
+                try Data(weightBody.prefix(splitOffset)).write(to: weightPartial)
+                try "\"w1\"".write(to: weightValidator, atomically: true, encoding: .utf8)
+                throw CorruptedAfterResumeFailure()
+            }
+            if attempt == 2 {
+                if FileManager.default.fileExists(atPath: sentinel.path) {
+                    _ = sentinelAliveOnAttempt2.increment()
+                }
+                // Resume finished weight.bin, but coremldata.bin is still corrupt.
+                let data = try Data(contentsOf: coremldataDest)
+                if data != freshCoremldata {
+                    throw CorruptedAfterResumeFailure()
+                }
+                return data
+            }
+            return try Data(contentsOf: coremldataDest)
+        }
+
+        XCTAssertEqual(attempts.count, 3)
+        XCTAssertEqual(
+            sentinelAliveOnAttempt2.count, 1,
+            "attempt 2 must preserve the cache to resume before falling back to purge")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: sentinel.path),
+            "failed resume attempt must fall back to purging and cleanly re-downloading")
+        XCTAssertEqual(result, freshCoremldata)
+
+        let weightRequests = HardeningStubURLProtocol.recordedRequests().filter {
+            $0.url?.absoluteString == weightURL
+        }
+        XCTAssertEqual(weightRequests.count, 2)
+        XCTAssertEqual(
+            weightRequests.first?.value(forHTTPHeaderField: "Range"),
+            "bytes=\(splitOffset)-",
+            "attempt 2 must resume via HTTP Range")
+        XCTAssertNil(
+            weightRequests.last?.value(forHTTPHeaderField: "Range"),
+            "attempt 3 after purge must perform a clean full download")
     }
 
     // MARK: - Shared URLSession, per-task delegate isolation, and NetworkActivity.observer

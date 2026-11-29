@@ -156,12 +156,20 @@ enum ModelCache {
     /// (issue #819, #1150). This check reports such a bundle as incomplete so
     /// the downloader re-runs and resumes the partial file.
     static func incompleteFiles(at repoPath: URL, requiredFiles: Set<String>) -> [String] {
-        requiredFiles.filter { file in
+        let fm = FileManager.default
+        return requiredFiles.filter { file in
             let path = repoPath.appendingPathComponent(file)
             if file.hasSuffix(".mlmodelc") {
                 return (try? validateCompiledModelLayout(at: path, name: file)) == nil
             }
-            return !FileManager.default.fileExists(atPath: path.path)
+            var isDirectory: ObjCBool = false
+            guard fm.fileExists(atPath: path.path, isDirectory: &isDirectory) else {
+                return true
+            }
+            if isDirectory.boolValue {
+                return containsPartialDownload(at: path)
+            }
+            return fm.fileExists(atPath: path.appendingPathExtension("partial").path)
         }.sorted()
     }
 
@@ -182,6 +190,59 @@ enum ModelCache {
             return true
         }
         return false
+    }
+
+    /// `true` when any required file or bundle under `repoPath` has an
+    /// in-progress `*.partial` staging file. Unrelated optional bundles or
+    /// sibling variants outside `requiredFiles` are ignored so their partial
+    /// files cannot block recovery of a corrupted required bundle.
+    static func containsPartialDownload(at repoPath: URL, requiredFiles: Set<String>) -> Bool {
+        let fm = FileManager.default
+        for file in requiredFiles {
+            let path = repoPath.appendingPathComponent(file)
+            var isDirectory: ObjCBool = false
+            if fm.fileExists(atPath: path.path, isDirectory: &isDirectory), isDirectory.boolValue {
+                if containsPartialDownload(at: path) {
+                    return true
+                }
+            } else {
+                let partialPath = path.appendingPathExtension("partial").path
+                if fm.fileExists(atPath: partialPath) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Remove any orphan `*.partial` and `*.etag` download staging files under
+    /// `url` (for a directory bundle) or alongside `url` (for a plain file),
+    /// e.g. leftovers from files renamed or removed upstream after a successful
+    /// download pass.
+    static func sweepPartialDownloads(at url: URL) {
+        let fm = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return }
+
+        if !isDirectory.boolValue {
+            let partial = url.appendingPathExtension("partial")
+            try? fm.removeItem(at: partial)
+            try? fm.removeItem(at: FileDownloader.resumeValidatorURL(for: partial))
+            return
+        }
+
+        guard let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: nil) else {
+            return
+        }
+        var stale: [URL] = []
+        for case let item as URL in enumerator
+        where item.pathExtension == "partial" || item.pathExtension == "etag" {
+            stale.append(item)
+        }
+        for item in stale {
+            logger.warning("Removing orphan staging file: \(item.path)")
+            try? fm.removeItem(at: item)
+        }
     }
 
     /// Files whose on-disk size is smaller than (or missing versus) the

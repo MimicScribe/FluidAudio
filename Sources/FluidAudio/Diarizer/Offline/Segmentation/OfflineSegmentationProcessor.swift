@@ -53,6 +53,110 @@ public struct OfflineSegmentationProcessor {
         )
     }
 
+    /// Compute softmax probabilities (and optional log-probabilities) plus the
+    /// argmax class index for a single frame of raw segmentation logits.
+    ///
+    /// If the frame contains any NaN or yields a non-finite normalization sum
+    /// (e.g. NaN, +Inf, or all -Inf logits), emits zero probabilities and
+    /// `bestIndex = 0` rather than a uniform distribution (a uniform 1/8
+    /// powerset distribution marginalizes to 0.5 per speaker and spawns 3
+    /// phantom active speakers).
+    @inline(__always)
+    static func computeFrameSoftmax(
+        logits framePtr: UnsafePointer<Float>,
+        classes: Int,
+        probabilities: inout [Float],
+        logProbs: UnsafeMutablePointer<Float>? = nil
+    ) -> (bestIndex: Int, isValid: Bool) {
+        guard classes > 0 else {
+            return (0, false)
+        }
+
+        if probabilities.count != classes {
+            probabilities = [Float](repeating: 0, count: classes)
+        }
+
+        var bestIndex = 0
+        var maxVal = framePtr[0]
+        var hasNaN = maxVal.isNaN
+        for cls in 1..<classes {
+            let value = framePtr[cls]
+            if value.isNaN {
+                hasNaN = true
+            }
+            if value > maxVal {
+                maxVal = value
+                bestIndex = cls
+            }
+        }
+
+        if hasNaN || !maxVal.isFinite {
+            probabilities.withUnsafeMutableBufferPointer { probBuf in
+                guard let probBase = probBuf.baseAddress else { return }
+                vDSP_vclr(probBase, 1, vDSP_Length(classes))
+            }
+            if let logProbs {
+                var negInf = -Float.infinity
+                vDSP_vfill(&negInf, logProbs, 1, vDSP_Length(classes))
+            }
+            return (0, false)
+        }
+
+        var negMax = -maxVal
+        var expSum: Float = 0
+        probabilities.withUnsafeMutableBufferPointer { probBuf in
+            guard let probBase = probBuf.baseAddress else { return }
+            vDSP_vsadd(
+                framePtr,
+                1,
+                &negMax,
+                probBase,
+                1,
+                vDSP_Length(classes)
+            )
+            var count = Int32(classes)
+            vvexpf(probBase, probBase, &count)
+            vDSP_sve(probBase, 1, &expSum, vDSP_Length(classes))
+            if expSum > 0 && expSum.isFinite {
+                var invSum = 1.0 / expSum
+                vDSP_vsmul(
+                    probBase,
+                    1,
+                    &invSum,
+                    probBase,
+                    1,
+                    vDSP_Length(classes)
+                )
+            } else {
+                vDSP_vclr(probBase, 1, vDSP_Length(classes))
+            }
+        }
+
+        let isValid = expSum > 0 && expSum.isFinite
+        if !isValid {
+            bestIndex = 0
+        }
+
+        if let logProbs {
+            if isValid {
+                var negLogSumExp = -(maxVal + log(expSum))
+                vDSP_vsadd(
+                    framePtr,
+                    1,
+                    &negLogSumExp,
+                    logProbs,
+                    1,
+                    vDSP_Length(classes)
+                )
+            } else {
+                var negInf = -Float.infinity
+                vDSP_vfill(&negInf, logProbs, 1, vDSP_Length(classes))
+            }
+        }
+
+        return (bestIndex, isValid)
+    }
+
     func process(
         audioSamples: [Float],
         segmentationModel: MLModel,
@@ -375,76 +479,30 @@ public struct OfflineSegmentationProcessor {
                     let framePtr = logitsPointer.advanced(by: start)
 
                     var bestIndex = 0
+                    var frameIsValid = false
                     if classes > 0 {
-                        var maxVal = framePtr[0]
-                        for cls in 1..<classes {
-                            let value = framePtr[cls]
-                            if value > maxVal {
-                                maxVal = value
-                                bestIndex = cls
-                            }
-                        }
-
-                        var negMax = -maxVal
-                        var expSum: Float = 0
-                        probabilityBuffer.withUnsafeMutableBufferPointer { probBuf in
-                            guard let probBase = probBuf.baseAddress else { return }
-                            vDSP_vsadd(
-                                framePtr,
-                                1,
-                                &negMax,
-                                probBase,
-                                1,
-                                vDSP_Length(classes)
-                            )
-                            var count = Int32(classes)
-                            vvexpf(probBase, probBase, &count)
-                            vDSP_sve(probBase, 1, &expSum, vDSP_Length(classes))
-                            if expSum > 0 && expSum.isFinite {
-                                var invSum = 1.0 / expSum
-                                vDSP_vsmul(
-                                    probBase,
-                                    1,
-                                    &invSum,
-                                    probBase,
-                                    1,
-                                    vDSP_Length(classes)
-                                )
-                            } else {
-                                var uniform = 1.0 / Float(classes)
-                                vDSP_vfill(&uniform, probBase, 1, vDSP_Length(classes))
-                            }
-                        }
-
-                        logProbsArgmax.append(Int32(bestIndex))
-
                         if retainLogProbs {
                             chunkLogProbs[frameIndex].withUnsafeMutableBufferPointer { destination in
-                                guard let destinationBase = destination.baseAddress else { return }
-                                if expSum > 0 && expSum.isFinite {
-                                    var negLogSumExp = -(maxVal + log(expSum))
-                                    vDSP_vsadd(
-                                        framePtr,
-                                        1,
-                                        &negLogSumExp,
-                                        destinationBase,
-                                        1,
-                                        vDSP_Length(classes)
-                                    )
-                                } else {
-                                    var uniformLogProb = -log(Float(classes))
-                                    vDSP_vfill(
-                                        &uniformLogProb,
-                                        destinationBase,
-                                        1,
-                                        vDSP_Length(classes)
-                                    )
-                                }
+                                let result = Self.computeFrameSoftmax(
+                                    logits: framePtr,
+                                    classes: classes,
+                                    probabilities: &probabilityBuffer,
+                                    logProbs: destination.baseAddress
+                                )
+                                bestIndex = result.bestIndex
+                                frameIsValid = result.isValid
                             }
+                        } else {
+                            let result = Self.computeFrameSoftmax(
+                                logits: framePtr,
+                                classes: classes,
+                                probabilities: &probabilityBuffer
+                            )
+                            bestIndex = result.bestIndex
+                            frameIsValid = result.isValid
                         }
-                    } else {
-                        logProbsArgmax.append(0)
                     }
+                    logProbsArgmax.append(Int32(bestIndex))
 
                     for cls in 0..<min(classes, classProbabilitySums.count) {
                         classProbabilitySums[cls] += probabilityBuffer[cls]
@@ -496,9 +554,11 @@ public struct OfflineSegmentationProcessor {
                     chunkSpeakerProbs[frameIndex][1] = s1
                     chunkSpeakerProbs[frameIndex][2] = s2
 
-                    let speechProbability = max(0, min(1, 1 - emptyProbability))
-                    if speechProbability >= onsetThreshold {
-                        speechFrameCount += 1
+                    if frameIsValid {
+                        let speechProbability = max(0, min(1, 1 - emptyProbability))
+                        if speechProbability >= onsetThreshold {
+                            speechFrameCount += 1
+                        }
                     }
                 }
 

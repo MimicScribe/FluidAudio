@@ -42,8 +42,12 @@ enum FileDownloader {
         configuration: URLSessionConfiguration? = nil,
         onBytes: (@Sendable (Int64, Int64) -> Void)? = nil
     ) async throws -> Outcome {
+        let partialURL = destination.appendingPathExtension("partial")
         if FileManager.default.fileExists(atPath: destination.path) {
             if file.size <= 0 || fileSize(at: destination) > 0 {
+                // Clean any leftover sibling .partial/.etag from an interrupted
+                // duplicate or raced download so it cannot brick layout validation.
+                clearPartialDownload(partialURL)
                 return .alreadyPresent
             }
             logger.warning(
@@ -62,6 +66,7 @@ enum FileDownloader {
 
         // HuggingFace returns 500 for 0-byte files — create empty file locally.
         if file.size == 0 {
+            clearPartialDownload(partialURL)
             FileManager.default.createFile(atPath: destination.path, contents: Data())
             return .createdEmpty
         }
@@ -75,7 +80,7 @@ enum FileDownloader {
             request: request,
             path: file.path,
             expectedSize: file.size,
-            partialFileURL: destination.appendingPathExtension("partial"),
+            partialFileURL: partialURL,
             onProgress: onBytes,
             config: config,
             configuration: configuration
