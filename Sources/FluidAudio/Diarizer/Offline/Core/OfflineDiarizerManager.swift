@@ -301,7 +301,7 @@ public final class OfflineDiarizerManager {
                 group.addTask(priority: .userInitiated) {
                     let extractor = OfflineEmbeddingExtractor(
                         fbankModel: capturedModels.fbankModel,
-                        embeddingModel: capturedModels.embeddingModel,
+                        embeddingBackend: capturedModels.embeddingBackend,
                         pldaTransform: PLDATransform(
                             pldaRhoModel: capturedModels.pldaRhoModel,
                             psi: capturedModels.pldaPsi
@@ -528,7 +528,7 @@ public final class OfflineDiarizerManager {
         if config.zeroVoteReembed.enabled, !centroids.isEmpty {
             let extractor = OfflineEmbeddingExtractor(
                 fbankModel: models.fbankModel,
-                embeddingModel: models.embeddingModel,
+                embeddingBackend: models.embeddingBackend,
                 pldaTransform: pldaTransform,
                 config: config
             )
@@ -892,7 +892,7 @@ public final class OfflineDiarizerManager {
     private func prewarmEmbeddingStack(models: OfflineDiarizerModels) async throws {
         let extractor = OfflineEmbeddingExtractor(
             fbankModel: models.fbankModel,
-            embeddingModel: models.embeddingModel,
+            embeddingBackend: models.embeddingBackend,
             pldaTransform: PLDATransform(pldaRhoModel: models.pldaRhoModel, psi: models.pldaPsi),
             config: config
         )

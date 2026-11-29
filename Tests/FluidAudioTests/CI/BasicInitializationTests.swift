@@ -367,8 +367,14 @@ extension CoreMLDiarizerTests {
         // compute units; the fbank front-end intentionally stays on `.cpuOnly`.
         XCTAssertEqual(
             models.segmentationModel.configuration.computeUnits, customConfig.computeUnits)
-        XCTAssertEqual(
-            models.embeddingModel.configuration.computeUnits, customConfig.computeUnits)
+        switch models.embeddingBackend {
+        case .monolithic(let embeddingModel):
+            XCTAssertEqual(
+                embeddingModel.configuration.computeUnits, customConfig.computeUnits)
+        case .split(let splitModels):
+            XCTAssertEqual(
+                splitModels.backboneB1.configuration.computeUnits, customConfig.computeUnits)
+        }
         XCTAssertEqual(
             models.pldaRhoModel.configuration.computeUnits, customConfig.computeUnits)
     }

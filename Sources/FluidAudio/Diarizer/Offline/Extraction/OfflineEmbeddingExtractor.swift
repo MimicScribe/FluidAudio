@@ -202,6 +202,7 @@ private struct EmbeddingConsumerResult: Sendable {
     let pldaOutputCount: Int
     let pldaBatchCallCount: Int
     let skippedEmbeddingCount: Int
+    let splitBackboneCallCount: Int
 }
 
 @available(macOS 14.0, iOS 17.0, *)
@@ -213,7 +214,7 @@ private enum ExtractionTaskResult: Sendable {
 @available(macOS 14.0, iOS 17.0, *)
 struct OfflineEmbeddingExtractor: @unchecked Sendable {
     private let fbankModel: MLModel
-    private let embeddingModel: MLModel
+    private let embeddingBackend: EmbeddingBackend
     private let pldaTransform: PLDATransform
     private let config: OfflineDiarizerConfig
     private let logger = AppLogger(category: "OfflineEmbedding")
@@ -237,8 +238,22 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
         pldaTransform: PLDATransform,
         config: OfflineDiarizerConfig
     ) {
+        self.init(
+            fbankModel: fbankModel,
+            embeddingBackend: .monolithic(embeddingModel),
+            pldaTransform: pldaTransform,
+            config: config
+        )
+    }
+
+    init(
+        fbankModel: MLModel,
+        embeddingBackend: EmbeddingBackend,
+        pldaTransform: PLDATransform,
+        config: OfflineDiarizerConfig
+    ) {
         self.fbankModel = fbankModel
-        self.embeddingModel = embeddingModel
+        self.embeddingBackend = embeddingBackend
         self.pldaTransform = pldaTransform
         self.config = config
 
@@ -276,66 +291,81 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
             preconditionFailure("FBANK model must expose `fbank_features` multiarray output")
         }
         self.fbankOutputName = "fbank_features"
-
-        // Resolve embedding model inputs
-        let embeddingDescription = embeddingModel.modelDescription
-        let embeddingInputs = embeddingDescription.inputDescriptionsByName
-        guard
-            let fbankFeatureInput = embeddingInputs["fbank_features"],
-            fbankFeatureInput.type == .multiArray
-        else {
-            logger.error("Embedding model missing `fbank_features` multiarray input")
-            preconditionFailure("Embedding model must expose `fbank_features` multiarray input")
-        }
-        self.fbankFeatureName = "fbank_features"
-
-        guard
-            let weightInput = embeddingInputs["weights"],
-            let weightConstraint = weightInput.multiArrayConstraint
-        else {
-            logger.error("Embedding model missing `weights` multiarray input")
-            preconditionFailure("Embedding model must expose `weights` MLMultiArray input")
-        }
-        self.weightInputName = "weights"
-        let resolvedWeightFrames = OfflineEmbeddingExtractor.resolveElementCount(
-            from: weightConstraint,
-            fallback: 589
-        )
-        self.weightFrameCount = max(1, resolvedWeightFrames)
-        let weightFallbackShape = OfflineEmbeddingExtractor.defaultShape(
-            dimensionHint: OfflineEmbeddingExtractor.dimensionHint(for: weightConstraint),
-            minimumCount: 2,
-            lastDimension: self.weightFrameCount
-        )
-        self.weightInputShape = OfflineEmbeddingExtractor.sanitizedShape(
-            from: weightConstraint,
-            fallback: weightFallbackShape
-        )
-
         self.modelBatchLimit = max(1, min(config.embeddingBatchSize, 32))
 
-        let embeddingOutputs = embeddingDescription.outputDescriptionsByName
-        guard let embeddingOutputDescription = embeddingOutputs["embedding"] else {
-            logger.error("Embedding model missing `embedding` multiarray output")
-            preconditionFailure("Embedding model must expose `embedding` multiarray output")
-        }
-        self.embeddingOutputName = "embedding"
-        if embeddingOutputs.count == 1,
-            embeddingOutputDescription.type == .multiArray,
-            let embeddingConstraint = embeddingOutputDescription.multiArrayConstraint,
-            embeddingConstraint.dataType == .float32,
-            let staticShape = OfflineEmbeddingExtractor.staticOutputShape(from: embeddingConstraint)
-        {
-            self.embeddingOutputBacking = try? MLMultiArray(shape: staticShape, dataType: .float32)
-        } else {
-            self.embeddingOutputBacking = nil
-        }
+        switch embeddingBackend {
+        case .monolithic(let embeddingModel):
+            // Resolve monolithic embedding model inputs
+            let embeddingDescription = embeddingModel.modelDescription
+            let embeddingInputs = embeddingDescription.inputDescriptionsByName
+            guard
+                let fbankFeatureInput = embeddingInputs["fbank_features"],
+                fbankFeatureInput.type == .multiArray
+            else {
+                logger.error("Embedding model missing `fbank_features` multiarray input")
+                preconditionFailure("Embedding model must expose `fbank_features` multiarray input")
+            }
+            self.fbankFeatureName = "fbank_features"
 
-        let audioShapeString = fbankInputShape.map { "\($0.intValue)" }.joined(separator: "×")
-        let weightShapeString = weightInputShape.map { "\($0.intValue)" }.joined(separator: "×")
-        logger.debug(
-            "Offline embedding configured with FBANK input \(fbankInputName)[\(audioShapeString)] → \(fbankOutputName); embedding consumes \(fbankFeatureName) + \(weightInputName)[\(weightShapeString)] (frames=\(weightFrameCount)), maxBatch=\(modelBatchLimit), output=\(embeddingOutputName)"
-        )
+            guard
+                let weightInput = embeddingInputs["weights"],
+                let weightConstraint = weightInput.multiArrayConstraint
+            else {
+                logger.error("Embedding model missing `weights` multiarray input")
+                preconditionFailure("Embedding model must expose `weights` MLMultiArray input")
+            }
+            self.weightInputName = "weights"
+            let resolvedWeightFrames = OfflineEmbeddingExtractor.resolveElementCount(
+                from: weightConstraint,
+                fallback: 589
+            )
+            self.weightFrameCount = max(1, resolvedWeightFrames)
+            let weightFallbackShape = OfflineEmbeddingExtractor.defaultShape(
+                dimensionHint: OfflineEmbeddingExtractor.dimensionHint(for: weightConstraint),
+                minimumCount: 2,
+                lastDimension: self.weightFrameCount
+            )
+            self.weightInputShape = OfflineEmbeddingExtractor.sanitizedShape(
+                from: weightConstraint,
+                fallback: weightFallbackShape
+            )
+
+            let embeddingOutputs = embeddingDescription.outputDescriptionsByName
+            guard let embeddingOutputDescription = embeddingOutputs["embedding"] else {
+                logger.error("Embedding model missing `embedding` multiarray output")
+                preconditionFailure("Embedding model must expose `embedding` multiarray output")
+            }
+            self.embeddingOutputName = "embedding"
+            if embeddingOutputs.count == 1,
+                embeddingOutputDescription.type == .multiArray,
+                let embeddingConstraint = embeddingOutputDescription.multiArrayConstraint,
+                embeddingConstraint.dataType == .float32,
+                let staticShape = OfflineEmbeddingExtractor.staticOutputShape(from: embeddingConstraint)
+            {
+                self.embeddingOutputBacking = try? MLMultiArray(shape: staticShape, dataType: .float32)
+            } else {
+                self.embeddingOutputBacking = nil
+            }
+
+            let audioShapeString = fbankInputShape.map { "\($0.intValue)" }.joined(separator: "×")
+            let weightShapeString = weightInputShape.map { "\($0.intValue)" }.joined(separator: "×")
+            logger.debug(
+                "Offline embedding configured (monolithic) with FBANK input \(fbankInputName)[\(audioShapeString)] → \(fbankOutputName); embedding consumes \(fbankFeatureName) + \(weightInputName)[\(weightShapeString)] (frames=\(weightFrameCount)), maxBatch=\(modelBatchLimit), output=\(embeddingOutputName)"
+            )
+
+        case .split:
+            self.fbankFeatureName = SplitWeSpeakerExtractor.fbankInputName
+            self.weightInputName = "weights"
+            self.weightFrameCount = SplitWeSpeakerExtractor.maskFrameCount
+            self.weightInputShape = [1, NSNumber(value: SplitWeSpeakerExtractor.maskFrameCount)]
+            self.embeddingOutputName = SplitWeSpeakerExtractor.featuresOutputName
+            self.embeddingOutputBacking = nil
+
+            let audioShapeString = fbankInputShape.map { "\($0.intValue)" }.joined(separator: "×")
+            logger.debug(
+                "Offline embedding configured (split WeSpeaker b1) with FBANK input \(fbankInputName)[\(audioShapeString)] → \(fbankOutputName); host pooling frames=\(weightFrameCount), maxBatch=\(modelBatchLimit)"
+            )
+        }
     }
 
     func extractEmbeddings(
@@ -427,12 +457,31 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
         for frame in 0..<activeFrames {
             weights[frame] = 1
         }
-        let weightsArray = try prepareWeightsInput(weights: weights)
 
-        return try runEmbeddingModel(
-            fbankFeatures: fbankFeatures,
-            weightsArray: weightsArray
-        )
+        switch embeddingBackend {
+        case .monolithic:
+            let weightsArray = try prepareWeightsInput(weights: weights)
+            return try runEmbeddingModel(
+                fbankFeatures: fbankFeatures,
+                weightsArray: weightsArray
+            )
+        case .split(let splitModels):
+            let splitExtractor = SplitWeSpeakerExtractor(
+                models: splitModels,
+                outputBackingsPolicy: outputBackingsPolicy
+            )
+            guard
+                let embedding = try splitExtractor.extractMasks(
+                    fbank: fbankFeatures,
+                    masks: [weights]
+                ).first
+            else {
+                throw OfflineDiarizationError.processingFailed(
+                    "embedSpan: split WeSpeaker extractor produced no embedding"
+                )
+            }
+            return embedding
+        }
     }
 
     func extractEmbeddings<S: AsyncSequence>(
@@ -597,6 +646,13 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
                 consumerResult.processedMasks > 0 ? embeddingMs / Double(consumerResult.processedMasks) : 0
             let pldaPerValid =
                 consumerResult.processedMasks > 0 ? pldaMs / Double(consumerResult.processedMasks) : 0
+            let splitTag: String
+            switch embeddingBackend {
+            case .split:
+                splitTag = ", wespeakerSplit=on backboneCalls=\(consumerResult.splitBackboneCallCount)"
+            case .monolithic:
+                splitTag = ", wespeakerSplit=off"
+            }
             let message =
                 """
                 Embedding timings: fbankTotal=\(String(format: "%.2f", fbankMs))ms (perWindow=\(String(format: "%.3f", fbankPerWindow))ms), \
@@ -604,7 +660,7 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
                 resampleTotal=\(String(format: "%.2f", resampleMs))ms (perValid=\(String(format: "%.3f", resamplePerValid))ms), \
                 embeddingTotal=\(String(format: "%.2f", embeddingMs))ms (perValid=\(String(format: "%.3f", embeddingPerValid))ms), \
                 pldaTotal=\(String(format: "%.2f", pldaMs))ms (perValid=\(String(format: "%.3f", pldaPerValid))ms), \
-                batches(fbank=\(producerResult.fbankBatchCallCount), plda=\(consumerResult.pldaBatchCallCount))\(consumerResult.skippedEmbeddingCount > 0 ? ", skipped=\(consumerResult.skippedEmbeddingCount)/\(consumerResult.processedMasks)" : "")
+                batches(fbank=\(producerResult.fbankBatchCallCount), plda=\(consumerResult.pldaBatchCallCount))\(consumerResult.skippedEmbeddingCount > 0 ? ", skipped=\(consumerResult.skippedEmbeddingCount)/\(consumerResult.processedMasks)" : "")\(splitTag)
                 """
             logger.debug(message)
             Self.emitProfileLog(message)
@@ -622,12 +678,21 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
         vDSP_vclr(warmupAudioPointer, 1, vDSP_Length(warmupAudioArray.count))
 
         let warmupFbankFeatures = try runFbankModel(audioArray: warmupAudioArray)
-        let zeroWeights = [Float](repeating: 0, count: weightFrameCount)
-        let warmupWeightsArray = try prepareWeightsInput(weights: zeroWeights)
-        _ = try runEmbeddingModel(
-            fbankFeatures: warmupFbankFeatures,
-            weightsArray: warmupWeightsArray
-        )
+        switch embeddingBackend {
+        case .monolithic:
+            let zeroWeights = [Float](repeating: 0, count: weightFrameCount)
+            let warmupWeightsArray = try prepareWeightsInput(weights: zeroWeights)
+            _ = try runEmbeddingModel(
+                fbankFeatures: warmupFbankFeatures,
+                weightsArray: warmupWeightsArray
+            )
+        case .split(let splitModels):
+            let splitExtractor = SplitWeSpeakerExtractor(
+                models: splitModels,
+                outputBackingsPolicy: outputBackingsPolicy
+            )
+            try splitExtractor.runWarmup()
+        }
     }
 
     private func resolveFrameDuration(frameDuration: Double, numFrames: Int) -> Double {
@@ -782,6 +847,17 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
             maxPLDABatch: maxPLDABatch
         )
 
+        let splitExtractor: SplitWeSpeakerExtractor?
+        switch embeddingBackend {
+        case .split(let splitModels):
+            splitExtractor = SplitWeSpeakerExtractor(
+                models: splitModels,
+                outputBackingsPolicy: outputBackingsPolicy
+            )
+        case .monolithic:
+            splitExtractor = nil
+        }
+
         // Cache for embedding skip strategy (maskSimilarity).
         // Keyed by local speaker index (0..2 within each powerset chunk).
         // Cleared between FBANK batches to prevent stale cross-batch hits,
@@ -802,6 +878,7 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
                     try await processChunk(
                         info: batch.infos[index],
                         fbankFeatures: fbankFeatures,
+                        splitExtractor: splitExtractor,
                         maxPLDABatch: maxPLDABatch,
                         skipThreshold: skipThreshold,
                         clock: clock,
@@ -848,7 +925,8 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
             evaluatedMaskCount: state.evaluatedMaskCount,
             pldaOutputCount: state.pldaOutputCount,
             pldaBatchCallCount: state.pldaBatchCallCount,
-            skippedEmbeddingCount: state.skippedEmbeddingCount
+            skippedEmbeddingCount: state.skippedEmbeddingCount,
+            splitBackboneCallCount: splitExtractor?.backboneCallCount ?? 0
         )
     }
 
@@ -890,6 +968,7 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
     private func processChunk(
         info: OfflineChunkBatchInfo,
         fbankFeatures: MLMultiArray,
+        splitExtractor: SplitWeSpeakerExtractor?,
         maxPLDABatch: Int,
         skipThreshold: Float?,
         clock: ContinuousClock,
@@ -962,6 +1041,8 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
                 )
             }
         }
+
+        var chunkBackbonePacked = false
 
         for speakerIndex in 0..<speakerCount {
             state.evaluatedMaskCount += 1
@@ -1048,11 +1129,19 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
                 state.skippedEmbeddingCount += 1
             } else {
                 let embeddingStart = resampleEnd
-                let weightsArray = try prepareWeightsInput(weights: resampledMask)
-                embedding256 = try runEmbeddingModel(
-                    fbankFeatures: fbankFeatures,
-                    weightsArray: weightsArray
-                )
+                if let splitExtractor {
+                    if !chunkBackbonePacked {
+                        try splitExtractor.runBackboneAndPack(fbankFeatures)
+                        chunkBackbonePacked = true
+                    }
+                    embedding256 = splitExtractor.poolPacked(mask: resampledMask)
+                } else {
+                    let weightsArray = try prepareWeightsInput(weights: resampledMask)
+                    embedding256 = try runEmbeddingModel(
+                        fbankFeatures: fbankFeatures,
+                        weightsArray: weightsArray
+                    )
+                }
                 let embeddingEnd = clock.now
                 state.embeddingDuration += embeddingStart.duration(to: embeddingEnd)
 
@@ -1234,7 +1323,12 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
         fbankFeatures: MLMultiArray,
         weightsArray: MLMultiArray
     ) throws -> [Float] {
-        try autoreleasepool {
+        guard case .monolithic(let embeddingModel) = embeddingBackend else {
+            throw OfflineDiarizationError.processingFailed(
+                "runEmbeddingModel called with non-monolithic embedding backend"
+            )
+        }
+        return try autoreleasepool {
             let provider = ZeroCopyDiarizerFeatureProvider(
                 features: [
                     fbankFeatureName: MLFeatureValue(multiArray: fbankFeatures),

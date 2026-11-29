@@ -3,14 +3,30 @@ import Foundation
 import OSLog
 
 @available(macOS 14.0, iOS 17.0, *)
+public enum EmbeddingBackend: Sendable {
+    case monolithic(MLModel)
+    case split(SplitWeSpeakerModels)
+}
+
+@available(macOS 14.0, iOS 17.0, *)
 public struct OfflineDiarizerModels: Sendable {
     public let segmentationModel: MLModel
     public let fbankModel: MLModel
-    public let embeddingModel: MLModel
+    public let embeddingBackend: EmbeddingBackend
     public let pldaRhoModel: MLModel
     public let pldaPsi: [Double]
 
     public let compilationDuration: TimeInterval
+
+    @available(*, deprecated, message: "Use embeddingBackend instead")
+    public var embeddingModel: MLModel? {
+        switch embeddingBackend {
+        case .monolithic(let model):
+            return model
+        case .split:
+            return nil
+        }
+    }
 
     private static let logger = AppLogger(category: "OfflineDiarizerModels")
 
@@ -54,17 +70,35 @@ public struct OfflineDiarizerModels: Sendable {
     public init(
         segmentationModel: MLModel,
         fbankModel: MLModel,
-        embeddingModel: MLModel,
+        embeddingBackend: EmbeddingBackend,
         pldaRhoModel: MLModel,
         pldaPsi: [Double],
         compilationDuration: TimeInterval
     ) {
         self.segmentationModel = segmentationModel
         self.fbankModel = fbankModel
-        self.embeddingModel = embeddingModel
+        self.embeddingBackend = embeddingBackend
         self.pldaRhoModel = pldaRhoModel
         self.pldaPsi = pldaPsi
         self.compilationDuration = compilationDuration
+    }
+
+    public init(
+        segmentationModel: MLModel,
+        fbankModel: MLModel,
+        embeddingModel: MLModel,
+        pldaRhoModel: MLModel,
+        pldaPsi: [Double],
+        compilationDuration: TimeInterval
+    ) {
+        self.init(
+            segmentationModel: segmentationModel,
+            fbankModel: fbankModel,
+            embeddingBackend: .monolithic(embeddingModel),
+            pldaRhoModel: pldaRhoModel,
+            pldaPsi: pldaPsi,
+            compilationDuration: compilationDuration
+        )
     }
 
     public static func defaultModelsDirectory() -> URL {
@@ -134,7 +168,7 @@ public struct OfflineDiarizerModels: Sendable {
         return OfflineDiarizerModels(
             segmentationModel: segmentation,
             fbankModel: fbank,
-            embeddingModel: embedding,
+            embeddingBackend: .monolithic(embedding),
             pldaRhoModel: plda,
             pldaPsi: pldaPsi,
             compilationDuration: compilationDuration
