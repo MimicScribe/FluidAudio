@@ -160,6 +160,9 @@ private struct EmbeddingConsumerState {
     var embeddingCache: [Int: CachedSpeakerEmbedding]
     var carryOut: EmbeddingSkipCarry?
     var transposedScratch: [Float]
+    var baseMaskScratch: [Float]
+    var cleanMaskScratch: [Float]
+    var overlapFramesScratch: [Bool]
     var processedMasks: Int = 0
     var fallbackMaskCount: Int = 0
     var emptyMaskCount: Int = 0
@@ -183,6 +186,9 @@ private struct EmbeddingConsumerState {
         self.embeddingCache = [:]
         self.carryOut = nil
         self.transposedScratch = []
+        self.baseMaskScratch = []
+        self.cleanMaskScratch = []
+        self.overlapFramesScratch = []
     }
 }
 
@@ -395,6 +401,22 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
         ).embeddings
     }
 
+    /// Creates a reusable split WeSpeaker extractor for serial callers that invoke
+    /// `embedSpan` repeatedly (e.g. zero-vote re-embedding). Returns `nil` when using the
+    /// monolithic backend.
+    ///
+    /// - Important: `SplitWeSpeakerExtractor` owns mutable scratch buffers and must NEVER be
+    ///   shared across concurrent tasks.
+    func makeSplitExtractor() -> SplitWeSpeakerExtractor? {
+        guard case .split(let splitModels) = embeddingBackend else {
+            return nil
+        }
+        return SplitWeSpeakerExtractor(
+            models: splitModels,
+            outputBackingsPolicy: outputBackingsPolicy
+        )
+    }
+
     /// Extract a single raw 256-dim embedding over an exact time span of the audio.
     ///
     /// Used by span re-embedding post-passes (zero-vote re-embed; the fork's
@@ -408,11 +430,15 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
     ///   - startSeconds: Span start, in seconds.
     ///   - endSeconds: Span end, in seconds. Spans longer than one model window are
     ///     truncated to the window duration.
+    ///   - splitExtractor: Optional reusable split WeSpeaker extractor for serial callers so
+    ///     repeated `embedSpan` calls avoid reallocating `~3.86 MB` of aligned scratch buffers
+    ///     per call. Never share one instance across concurrent tasks.
     /// - Returns: Raw embedding vector (not L2-normalized).
     func embedSpan(
         audioSource: AudioSampleSource,
         startSeconds: Double,
-        endSeconds: Double
+        endSeconds: Double,
+        splitExtractor reusableSplitExtractor: SplitWeSpeakerExtractor? = nil
     ) throws -> [Float] {
         let sampleRate = Double(config.sampleRate)
         let startSample = max(0, Int((startSeconds * sampleRate).rounded()))
@@ -466,10 +492,12 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
                 weightsArray: weightsArray
             )
         case .split(let splitModels):
-            let splitExtractor = SplitWeSpeakerExtractor(
-                models: splitModels,
-                outputBackingsPolicy: outputBackingsPolicy
-            )
+            let splitExtractor =
+                reusableSplitExtractor
+                ?? SplitWeSpeakerExtractor(
+                    models: splitModels,
+                    outputBackingsPolicy: outputBackingsPolicy
+                )
             guard
                 let embedding = try splitExtractor.extractMasks(
                     fbank: fbankFeatures,
@@ -983,26 +1011,32 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
 
         let minFramesForEmbedding = requiredMinFrames(for: info.frameDuration)
 
-        var baseMask = [Float](repeating: 0, count: frameCount)
-        var cleanMask = [Float](repeating: 0, count: frameCount)
-        let overlapFrames: [Bool]
+        if state.baseMaskScratch.count != frameCount {
+            state.baseMaskScratch = [Float](repeating: 0, count: frameCount)
+        }
         if config.embeddingExcludeOverlap {
+            if state.cleanMaskScratch.count != frameCount {
+                state.cleanMaskScratch = [Float](repeating: 0, count: frameCount)
+            }
+            if state.overlapFramesScratch.count != frameCount {
+                state.overlapFramesScratch = [Bool](repeating: false, count: frameCount)
+            } else {
+                state.overlapFramesScratch.withUnsafeMutableBufferPointer { buffer in
+                    buffer.initialize(repeating: false)
+                }
+            }
             let sliceStart = flatWeights.startIndex
-            var frames = [Bool](repeating: false, count: frameCount)
             for frame in 0..<frameCount {
                 let rowBase = sliceStart + frame * speakerCount
                 var active = 0
                 for speaker in 0..<speakerCount where flatWeights[rowBase + speaker] > overlapThreshold {
                     active += 1
                     if active > 1 {
-                        frames[frame] = true
+                        state.overlapFramesScratch[frame] = true
                         break
                     }
                 }
             }
-            overlapFrames = frames
-        } else {
-            overlapFrames = []
         }
 
         if state.transposedScratch.count < totalWeightCount {
@@ -1050,7 +1084,7 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
 
             let columnOffset = speakerIndex * frameCount
             state.transposedScratch.withUnsafeBufferPointer { transposedBuffer in
-                baseMask.withUnsafeMutableBufferPointer { pointer in
+                state.baseMaskScratch.withUnsafeMutableBufferPointer { pointer in
                     guard
                         let transposedBase = transposedBuffer.baseAddress,
                         let destBase = pointer.baseAddress
@@ -1060,21 +1094,13 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
                 }
             }
 
-            let baseSum = VDSPOperations.sum(baseMask)
+            let baseSum = VDSPOperations.sum(state.baseMaskScratch)
             if baseSum <= 0 {
                 state.maskPreparationDuration += maskStart.duration(to: clock.now)
                 state.emptyMaskCount += 1
                 continue
             }
 
-            cleanMask = baseMask
-            if config.embeddingExcludeOverlap {
-                for frame in 0..<frameCount where overlapFrames[frame] {
-                    cleanMask[frame] = 0
-                }
-            }
-
-            let cleanSum = VDSPOperations.sum(cleanMask)
             // 2026-08-07 MimicScribe fork divergence — #523's minActiveRatio filter +
             // binary-argmax masks delete ALL embeddings for sparse speakers (hard
             // ship-gate: 9 merge regressions, sparsest speaker lost in 6/57 files; both
@@ -1089,13 +1115,43 @@ struct OfflineEmbeddingExtractor: @unchecked Sendable {
             // }
             let maskToUse: [Float]
             let maskSum: Float
-            if cleanSum >= Float(minFramesForEmbedding) {
-                maskToUse = cleanMask
-                maskSum = cleanSum
+            if config.embeddingExcludeOverlap {
+                state.baseMaskScratch.withUnsafeBufferPointer { srcBuffer in
+                    state.cleanMaskScratch.withUnsafeMutableBufferPointer { dstBuffer in
+                        guard
+                            let srcBase = srcBuffer.baseAddress,
+                            let dstBase = dstBuffer.baseAddress
+                        else { return }
+                        dstBase.update(from: srcBase, count: frameCount)
+                    }
+                }
+                state.cleanMaskScratch.withUnsafeMutableBufferPointer { cleanBuffer in
+                    state.overlapFramesScratch.withUnsafeBufferPointer { overlapBuffer in
+                        guard
+                            let cleanBase = cleanBuffer.baseAddress,
+                            let overlapBase = overlapBuffer.baseAddress
+                        else { return }
+                        for frame in 0..<frameCount where overlapBase[frame] {
+                            cleanBase[frame] = 0
+                        }
+                    }
+                }
+
+                let cleanSum = VDSPOperations.sum(state.cleanMaskScratch)
+                if cleanSum >= Float(minFramesForEmbedding) {
+                    maskToUse = state.cleanMaskScratch
+                    maskSum = cleanSum
+                } else {
+                    maskToUse = state.baseMaskScratch
+                    maskSum = baseSum
+                    state.fallbackMaskCount += 1
+                }
             } else {
-                maskToUse = baseMask
+                maskToUse = state.baseMaskScratch
                 maskSum = baseSum
-                state.fallbackMaskCount += 1
+                if baseSum < Float(minFramesForEmbedding) {
+                    state.fallbackMaskCount += 1
+                }
             }
 
             let maskPrepEnd = clock.now

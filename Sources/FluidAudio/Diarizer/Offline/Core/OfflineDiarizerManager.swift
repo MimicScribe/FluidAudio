@@ -532,11 +532,18 @@ public final class OfflineDiarizerManager {
                 pldaTransform: pldaTransform,
                 config: config
             )
+            // Lazily allocated once and reused across the serial zero-vote loop
+            // (never shared across concurrent tasks).
+            var splitExtractor: SplitWeSpeakerExtractor?
             spanEmbedder = { startSeconds, endSeconds in
-                try? extractor.embedSpan(
+                if splitExtractor == nil {
+                    splitExtractor = extractor.makeSplitExtractor()
+                }
+                return try? extractor.embedSpan(
                     audioSource: audioSource,
                     startSeconds: startSeconds,
-                    endSeconds: endSeconds
+                    endSeconds: endSeconds,
+                    splitExtractor: splitExtractor
                 )
             }
         } else {

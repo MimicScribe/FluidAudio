@@ -828,8 +828,10 @@ public final class SplitWeSpeakerExtractor {
         // 6. L2 normalization with 1e-4 floor (non-finite pass-through preserved)
         var sumSq: Float = 0
         vDSP_svesq(emb, 1, &sumSq, vDSP_Length(embeddingDimension))
-        var invNorm: Float = 1.0 / max(sqrtf(max(0, sumSq)), 1e-4)
-        vDSP_vsmul(emb, 1, &invNorm, emb, 1, vDSP_Length(embeddingDimension))
+        if sumSq.isFinite {
+            var invNorm: Float = 1.0 / max(sqrtf(max(0, sumSq)), 1e-4)
+            vDSP_vsmul(emb, 1, &invNorm, emb, 1, vDSP_Length(embeddingDimension))
+        }
 
         return Array(UnsafeBufferPointer(start: emb, count: embeddingDimension))
     }

@@ -238,7 +238,8 @@ struct OfflineReconstruction {
             let activeClusters = Set(perFrameClusters[frameIndex])
             let averageScores = activationAverages[frameIndex]
 
-            for (cluster, accumulator) in activeSegments where !activeClusters.contains(cluster) {
+            for cluster in activeSegments.keys.sorted() where !activeClusters.contains(cluster) {
+                guard let accumulator = activeSegments[cluster] else { continue }
                 appendSegment(
                     cluster: cluster,
                     accumulator: accumulator,
@@ -267,7 +268,8 @@ struct OfflineReconstruction {
             }
         }
 
-        for (cluster, accumulator) in activeSegments {
+        for cluster in activeSegments.keys.sorted() {
+            guard let accumulator = activeSegments[cluster] else { continue }
             appendSegment(
                 cluster: cluster,
                 accumulator: accumulator,
@@ -496,13 +498,25 @@ struct OfflineReconstruction {
         output.append(segment)
     }
 
+    private static func deterministicSegmentOrder(
+        _ lhs: TimedSpeakerSegment, _ rhs: TimedSpeakerSegment
+    ) -> Bool {
+        if lhs.startTimeSeconds != rhs.startTimeSeconds {
+            return lhs.startTimeSeconds < rhs.startTimeSeconds
+        }
+        if lhs.speakerId != rhs.speakerId {
+            return lhs.speakerId < rhs.speakerId
+        }
+        return lhs.endTimeSeconds < rhs.endTimeSeconds
+    }
+
     private func mergeSegments(
         _ segments: [TimedSpeakerSegment],
         gapThreshold: Double
     ) -> [TimedSpeakerSegment] {
         guard !segments.isEmpty else { return [] }
 
-        let sorted = segments.sorted { $0.startTimeSeconds < $1.startTimeSeconds }
+        let sorted = segments.sorted(by: Self.deterministicSegmentOrder)
         var merged: [TimedSpeakerSegment] = []
         var current = sorted[0]
 
@@ -547,7 +561,7 @@ struct OfflineReconstruction {
     }
 
     private func sanitize(segments: [TimedSpeakerSegment]) -> [TimedSpeakerSegment] {
-        var ordered = segments.sorted { $0.startTimeSeconds < $1.startTimeSeconds }
+        var ordered = segments.sorted(by: Self.deterministicSegmentOrder)
         let minimumDuration = max(
             Float(config.minSegmentDuration),
             Float(config.segmentationMinDurationOn)

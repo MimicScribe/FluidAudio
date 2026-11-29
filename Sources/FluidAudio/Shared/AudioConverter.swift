@@ -857,17 +857,24 @@ final public class AudioConverter: Sendable {
 
         let inputFrameCount = Int(buffer.frameLength)
         let channelCount = Int(inputFormat.channelCount)
+        if inputFrameCount == 0 { return [] }
+        guard channelCount > 0 else {
+            throw AudioConverterError.failedToCreateBuffer
+        }
 
         // Step 1: Mix down to mono
-        var monoSamples = [Float](repeating: 0, count: inputFrameCount)
-        let channelWeight = 1.0 / Float(channelCount)
-
-        for frame in 0..<inputFrameCount {
-            var sum: Float = 0
-            for channel in 0..<channelCount {
-                sum += channelData[channel][frame]
+        let monoSamples = [Float](unsafeUninitializedCapacity: inputFrameCount) { dest, initializedCount in
+            guard let dstBase = dest.baseAddress else {
+                initializedCount = 0
+                return
             }
-            monoSamples[frame] = sum * channelWeight
+            Self.mixNonInterleavedFloatChannelsToMono(
+                from: channelData,
+                channelCount: channelCount,
+                frameCount: inputFrameCount,
+                into: dstBase
+            )
+            initializedCount = inputFrameCount
         }
 
         // Step 2: Resample if needed
@@ -958,16 +965,34 @@ final public class AudioConverter: Sendable {
             destination.frameLength = 0
             return
         }
-        let weight = 1.0 / Float(channelCount)
-        let dst = dstData[0]
-        for frame in 0..<frameCount {
-            var sum: Float = 0
-            for channel in 0..<channelCount {
-                sum += srcData[channel][frame]
-            }
-            dst[frame] = sum * weight
-        }
+        mixNonInterleavedFloatChannelsToMono(
+            from: srcData,
+            channelCount: channelCount,
+            frameCount: frameCount,
+            into: dstData[0]
+        )
         destination.frameLength = source.frameLength
+    }
+
+    /// Vectorized channel-averaging downmix matching left-to-right float accumulation + single final
+    /// `1 / Float(channelCount)` scale so multichannel pooling remains bit-identical to scalar sums.
+    private static func mixNonInterleavedFloatChannelsToMono(
+        from srcData: UnsafePointer<UnsafeMutablePointer<Float>>,
+        channelCount: Int,
+        frameCount: Int,
+        into dst: UnsafeMutablePointer<Float>
+    ) {
+        let length = vDSP_Length(frameCount)
+        if channelCount == 1 {
+            memcpy(dst, srcData[0], frameCount * MemoryLayout<Float>.stride)
+            return
+        }
+        vDSP_vadd(srcData[0], 1, srcData[1], 1, dst, 1, length)
+        for channel in 2..<channelCount {
+            vDSP_vadd(dst, 1, srcData[channel], 1, dst, 1, length)
+        }
+        var weight = 1.0 / Float(channelCount)
+        vDSP_vsmul(dst, 1, &weight, dst, 1, length)
     }
 
 }

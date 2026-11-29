@@ -285,30 +285,31 @@ internal final class BoundedAsyncChannel<Element: Sendable>: AsyncSequence, @unc
     ///   producers and consumers with the error outside the lock, guaranteeing zero deadlock when a
     ///   consumer throws while a producer is suspended.
     func finish(throwing error: Error? = nil) {
-        let (producers, consumers, resumeError): (
-            [CheckedContinuation<Bool, Error>],
-            [CheckedContinuation<Element?, Error>],
-            Error?
-        ) = state.withLock { s in
-            if let error {
-                if s.error == nil {
-                    s.error = error
+        let (producers, consumers, resumeError):
+            (
+                [CheckedContinuation<Bool, Error>],
+                [CheckedContinuation<Element?, Error>],
+                Error?
+            ) = state.withLock { s in
+                if let error {
+                    if s.error == nil {
+                        s.error = error
+                    }
+                    s.isFinished = true
+                    s.buffer.removeAll(keepingCapacity: false)
+                } else {
+                    guard !s.isFinished else {
+                        return ([], [], nil)
+                    }
+                    s.isFinished = true
                 }
-                s.isFinished = true
-                s.buffer.removeAll(keepingCapacity: false)
-            } else {
-                guard !s.isFinished else {
-                    return ([], [], nil)
-                }
-                s.isFinished = true
-            }
 
-            let producerContinuations = s.waitingProducers.map(\.continuation)
-            let consumerContinuations = s.waitingConsumers.map(\.continuation)
-            s.waitingProducers.removeAll(keepingCapacity: false)
-            s.waitingConsumers.removeAll(keepingCapacity: false)
-            return (producerContinuations, consumerContinuations, s.error)
-        }
+                let producerContinuations = s.waitingProducers.map(\.continuation)
+                let consumerContinuations = s.waitingConsumers.map(\.continuation)
+                s.waitingProducers.removeAll(keepingCapacity: false)
+                s.waitingConsumers.removeAll(keepingCapacity: false)
+                return (producerContinuations, consumerContinuations, s.error)
+            }
 
         if let resumeError {
             for continuation in producers {

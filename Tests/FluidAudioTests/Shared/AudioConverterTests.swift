@@ -727,6 +727,18 @@ final class AudioConverterTests: XCTestCase {
         for sample in manyConverted {
             XCTAssertEqual(sample, 1.0, accuracy: 0.001)
         }
+
+        // Empty multichannel buffer (frameLength == 0) returns empty output without error
+        let quadLayout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_Quadraphonic))
+        let quadFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            interleaved: false,
+            channelLayout: quadLayout
+        )
+        let emptyQuadBuffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: quadFormat, frameCapacity: 16))
+        emptyQuadBuffer.frameLength = 0
+        XCTAssertTrue(try audioConverter.resampleBuffer(emptyQuadBuffer).isEmpty)
     }
 
     func testLinearResampleInterpolationAccuracy() async throws {

@@ -643,4 +643,92 @@ final class OfflineSegmentationProcessorTests: XCTestCase {
         XCTAssertEqual(m1, 1.0, accuracy: 1e-6)
         XCTAssertEqual(m2, 0.0, accuracy: 1e-6)
     }
+
+    func testOfflineReconstructionDeterministicTieBreaking() {
+        let frames = 4
+        let numSpeakers = 3
+        let flatWeights: [Float] = [
+            0.9, 0.8, 0.0,
+            0.9, 0.0, 0.0,
+            0.0, 0.8, 0.0,
+            0.0, 0.8, 0.0,
+        ]
+        let segmentation = SegmentationOutput(
+            logProbs: [],
+            speakerWeightsFlat: flatWeights,
+            numChunks: 1,
+            numFrames: frames,
+            numSpeakers: numSpeakers,
+            chunkOffsets: [0.0],
+            frameDuration: 0.25
+        )
+        let hardClusters = [[0, 1, 2]]
+        let centroids: [[Double]] = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+
+        let mergeTieConfig = OfflineDiarizerConfig(
+            minSegmentDuration: 0.0,
+            minGapDuration: 0.30,
+            exclusiveSegments: false,
+            segmentationMinDurationOn: 0.0,
+            segmentationMinDurationOff: 0.0
+        )
+        let mergeReconstruction = OfflineReconstruction(config: mergeTieConfig)
+        let expectedMergeOrder = mergeReconstruction.buildSegments(
+            segmentation: segmentation,
+            hardClusters: hardClusters,
+            centroids: centroids
+        )
+        XCTAssertEqual(expectedMergeOrder.map(\.speakerId), ["S1", "S2"])
+        XCTAssertEqual(expectedMergeOrder.map(\.startTimeSeconds), [0.0, 0.0])
+        XCTAssertEqual(expectedMergeOrder.map(\.endTimeSeconds), [0.5, 1.0])
+
+        let exclusiveConfig = OfflineDiarizerConfig(
+            minSegmentDuration: 0.0,
+            minGapDuration: 0.0,
+            exclusiveSegments: true,
+            segmentationMinDurationOn: 0.0,
+            segmentationMinDurationOff: 0.0
+        )
+        let exclusiveReconstruction = OfflineReconstruction(config: exclusiveConfig)
+        let expectedExclusive = exclusiveReconstruction.buildSegments(
+            segmentation: segmentation,
+            hardClusters: hardClusters,
+            centroids: centroids
+        )
+        XCTAssertEqual(expectedExclusive.map(\.speakerId), ["S1", "S2"])
+        XCTAssertEqual(expectedExclusive.map(\.startTimeSeconds), [0.0, 0.5])
+        XCTAssertEqual(expectedExclusive.map(\.endTimeSeconds), [0.5, 1.0])
+
+        for _ in 0..<50 {
+            let mergeRun = mergeReconstruction.buildSegments(
+                segmentation: segmentation,
+                hardClusters: hardClusters,
+                centroids: centroids
+            )
+            XCTAssertEqual(mergeRun.map(\.speakerId), expectedMergeOrder.map(\.speakerId))
+            XCTAssertEqual(
+                mergeRun.map(\.startTimeSeconds.bitPattern),
+                expectedMergeOrder.map(\.startTimeSeconds.bitPattern)
+            )
+            XCTAssertEqual(
+                mergeRun.map(\.endTimeSeconds.bitPattern),
+                expectedMergeOrder.map(\.endTimeSeconds.bitPattern)
+            )
+
+            let exclusiveRun = exclusiveReconstruction.buildSegments(
+                segmentation: segmentation,
+                hardClusters: hardClusters,
+                centroids: centroids
+            )
+            XCTAssertEqual(exclusiveRun.map(\.speakerId), expectedExclusive.map(\.speakerId))
+            XCTAssertEqual(
+                exclusiveRun.map(\.startTimeSeconds.bitPattern),
+                expectedExclusive.map(\.startTimeSeconds.bitPattern)
+            )
+            XCTAssertEqual(
+                exclusiveRun.map(\.endTimeSeconds.bitPattern),
+                expectedExclusive.map(\.endTimeSeconds.bitPattern)
+            )
+        }
+    }
 }
