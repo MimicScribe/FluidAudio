@@ -1,6 +1,7 @@
-import AVFoundation
+@preconcurrency import AVFoundation
 import Foundation
 import XCTest
+import os
 
 @testable import FluidAudio
 
@@ -773,6 +774,388 @@ final class AudioConverterTests: XCTestCase {
 
             let result = try audioConverter.resampleBuffer(buffer)
             XCTAssertFalse(result.isEmpty, "Conversion \(i) should succeed")
+        }
+    }
+
+    // MARK: - Streaming Resample & Bit-Identity Tests
+
+    private static func makeTransientPCMBuffer(
+        sampleRate: Double,
+        channels: AVAudioChannelCount,
+        frameCount: Int,
+        seed initialSeed: UInt64
+    ) throws -> AVAudioPCMBuffer {
+        guard
+            let format = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: sampleRate,
+                channels: channels,
+                interleaved: false
+            ),
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)),
+            let channelData = buffer.floatChannelData
+        else {
+            throw AudioConverterError.failedToCreateBuffer
+        }
+        buffer.frameLength = AVAudioFrameCount(frameCount)
+
+        var seed = initialSeed
+        func nextNoise() -> Float {
+            seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Float(Double(seed >> 40) / Double(1 << 24) * 2.0 - 1.0)
+        }
+
+        for i in 0..<frameCount {
+            let t = Double(i) / sampleRate
+            let impulse: Float = (i % 1000 == 0) ? 0.9 : 0.0
+            for ch in 0..<Int(channels) {
+                let freq = 220.0 + Double(ch) * 3_080.0
+                let sample = Float(0.35 * sin(2.0 * .pi * freq * t)) + 0.25 * nextNoise() + (ch == 0 ? impulse : 0.0)
+                channelData[ch][i] = max(-1.0, min(1.0, sample))
+            }
+        }
+        return buffer
+    }
+
+    private func writeTransientWav(
+        sampleRate: Double,
+        channels: AVAudioChannelCount,
+        frameCount: Int,
+        seed: UInt64 = 0x2545_F491_4F6C_DD1D
+    ) throws -> URL {
+        let buffer = try Self.makeTransientPCMBuffer(
+            sampleRate: sampleRate,
+            channels: channels,
+            frameCount: frameCount,
+            seed: seed
+        )
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("audio-converter-stream-\(UUID().uuidString).wav")
+        let file = try AVAudioFile(forWriting: url, settings: buffer.format.settings)
+        try file.write(from: buffer)
+        return url
+    }
+
+    private func monolithicConvertBuffer(
+        _ buffer: AVAudioPCMBuffer,
+        targetSampleRate: Double = 16_000
+    ) throws -> [Float] {
+        let format = buffer.format
+        if format.sampleRate == targetSampleRate
+            && format.channelCount == 1
+            && format.commonFormat == .pcmFormatFloat32
+            && !format.isInterleaved
+        {
+            guard let data = buffer.floatChannelData else { return [] }
+            return Array(UnsafeBufferPointer(start: data[0], count: Int(buffer.frameLength)))
+        }
+
+        guard
+            let targetFormat = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: targetSampleRate,
+                channels: 1,
+                interleaved: false
+            ),
+            let converter = AVAudioConverter(from: format, to: targetFormat)
+        else {
+            throw AudioConverterError.failedToCreateConverter
+        }
+        converter.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_Mastering
+        converter.sampleRateConverterQuality = AVAudioQuality.max.rawValue
+
+        let ratio = targetSampleRate / format.sampleRate
+        let firstCapacity = max(
+            AVAudioFrameCount(1),
+            AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up))
+        )
+        guard
+            let firstOut = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: firstCapacity),
+            let drainOut = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 4096)
+        else {
+            throw AudioConverterError.failedToCreateBuffer
+        }
+
+        let provided = OSAllocatedUnfairLock(initialState: false)
+        let inputBlock: AVAudioConverterInputBlock = { _, status in
+            let wasProvided = provided.withLock { state -> Bool in
+                if state { return true }
+                state = true
+                return false
+            }
+            if !wasProvided {
+                status.pointee = .haveData
+                return buffer
+            } else {
+                status.pointee = .endOfStream
+                return nil
+            }
+        }
+
+        var result: [Float] = []
+        result.reserveCapacity(Int(firstCapacity))
+
+        var error: NSError?
+        let firstStatus = converter.convert(to: firstOut, error: &error, withInputFrom: inputBlock)
+        guard firstStatus != .error else { throw AudioConverterError.conversionFailed(error) }
+        if firstOut.frameLength > 0, let data = firstOut.floatChannelData {
+            result.append(contentsOf: UnsafeBufferPointer(start: data[0], count: Int(firstOut.frameLength)))
+        }
+
+        if firstStatus != .endOfStream {
+            while true {
+                drainOut.frameLength = 0
+                let status = converter.convert(to: drainOut, error: &error, withInputFrom: inputBlock)
+                guard status != .error else { throw AudioConverterError.conversionFailed(error) }
+                if drainOut.frameLength > 0, let data = drainOut.floatChannelData {
+                    result.append(contentsOf: UnsafeBufferPointer(start: data[0], count: Int(drainOut.frameLength)))
+                }
+                if status == .endOfStream { break }
+            }
+        }
+
+        return result
+    }
+
+    private func monolithicConvertWav(_ url: URL, targetSampleRate: Double = 16_000) throws -> [Float] {
+        let file = try AVAudioFile(forReading: url)
+        let format = file.processingFormat
+        let totalFrames = AVAudioFrameCount(file.length)
+        guard
+            let wholeBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: totalFrames),
+            let chunk = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096)
+        else {
+            throw AudioConverterError.failedToCreateBuffer
+        }
+        var offset: AVAudioFrameCount = 0
+        while file.framePosition < file.length {
+            let remaining = AVAudioFrameCount(min(Int64(chunk.frameCapacity), file.length - file.framePosition))
+            chunk.frameLength = 0
+            try file.read(into: chunk, frameCount: remaining)
+            if chunk.frameLength == 0 { break }
+            if let src = chunk.floatChannelData, let dst = wholeBuffer.floatChannelData {
+                for ch in 0..<Int(format.channelCount) {
+                    dst[ch].advanced(by: Int(offset)).update(from: src[ch], count: Int(chunk.frameLength))
+                }
+            }
+            offset += chunk.frameLength
+        }
+        wholeBuffer.frameLength = offset
+        return try monolithicConvertBuffer(wholeBuffer, targetSampleRate: targetSampleRate)
+    }
+
+    private static func isBitIdentical(_ actual: [Float], _ expected: [Float]) -> Bool {
+        guard actual.count == expected.count else { return false }
+        guard !actual.isEmpty else { return true }
+        return actual.withUnsafeBufferPointer { actualBuf in
+            expected.withUnsafeBufferPointer { expectedBuf in
+                guard let a = actualBuf.baseAddress, let e = expectedBuf.baseAddress else { return false }
+                return memcmp(a, e, actual.count * MemoryLayout<Float>.stride) == 0
+            }
+        }
+    }
+
+    private func assertBitIdentical(
+        _ actual: [Float],
+        _ expected: [Float],
+        _ message: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertEqual(actual.count, expected.count, "\(message): sample count mismatch", file: file, line: line)
+        guard actual.count == expected.count else { return }
+        if !Self.isBitIdentical(actual, expected) {
+            let mismatches = zip(actual, expected).filter { $0 != $1 }.count
+            let maxDiff = zip(actual, expected).map { abs($0 - $1) }.max() ?? 0
+            XCTFail(
+                "\(message): memcmp != 0 (\(mismatches) mismatched samples, max |Δ| = \(maxDiff))",
+                file: file,
+                line: line
+            )
+        }
+    }
+
+    func testResampleAudioFile16kHzMonoBitIdentity() async throws {
+        // Crosses multiple 1-second (16,000-frame) read chunks with an unaligned remainder.
+        let frameCount = 37_617
+        let url = try writeTransientWav(sampleRate: 16_000, channels: 1, frameCount: frameCount)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let expected = try monolithicConvertWav(url)
+        let streamedFirst = try audioConverter.resampleAudioFile(url)
+        let streamedSecond = try audioConverter.resampleAudioFile(url)
+
+        XCTAssertEqual(streamedFirst.count, frameCount)
+        assertBitIdentical(streamedFirst, expected, "16 kHz mono WAV must be memcmp-identical")
+        assertBitIdentical(streamedSecond, expected, "Repeated 16 kHz mono WAV read must be memcmp-identical")
+    }
+
+    func testResampleAudioFile16kHzStereoBitIdentity() async throws {
+        let frameCount = 37_617
+        let url = try writeTransientWav(sampleRate: 16_000, channels: 2, frameCount: frameCount)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let expected = try monolithicConvertWav(url)
+        let streamed = try audioConverter.resampleAudioFile(url)
+
+        XCTAssertEqual(streamed.count, frameCount)
+        assertBitIdentical(streamed, expected, "16 kHz stereo WAV must be bit-identical to monolithic conversion")
+    }
+
+    func testResampleAudioFile48kHzMonoParity() async throws {
+        // Crosses multiple 1-second (48,000-frame) read chunks with an unaligned remainder.
+        let frameCount = 112_817
+        let url = try writeTransientWav(sampleRate: 48_000, channels: 1, frameCount: frameCount)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let expected = try monolithicConvertWav(url)
+        let streamed = try audioConverter.resampleAudioFile(url)
+
+        assertBitIdentical(streamed, expected, "48 kHz mono streamed resample must match monolithic AVAudioConverter")
+    }
+
+    func testResampleAudioFile48kHzStereoParity() async throws {
+        let frameCount = 112_817
+        let url = try writeTransientWav(sampleRate: 48_000, channels: 2, frameCount: frameCount)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let expected = try monolithicConvertWav(url)
+        let streamed = try audioConverter.resampleAudioFile(url)
+
+        assertBitIdentical(streamed, expected, "48 kHz stereo streamed resample must match monolithic AVAudioConverter")
+    }
+
+    func testResampleAudioFile44_1kHzStereoParity() async throws {
+        // Non-integer rate ratio (44.1 kHz -> 16 kHz) across multiple read chunks.
+        let frameCount = 103_652
+        let url = try writeTransientWav(sampleRate: 44_100, channels: 2, frameCount: frameCount)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let expected = try monolithicConvertWav(url)
+        let streamed = try audioConverter.resampleAudioFile(url)
+
+        assertBitIdentical(streamed, expected, "44.1 kHz stereo streamed resample must match monolithic AVAudioConverter")
+    }
+
+    func testResampleLargeFloatArrayChunkedParity() async throws {
+        // Exceeds the 65,536-frame chunk boundary (>2 chunks + odd tail) in resampleWithAVAudio.
+        let frameCount = 150_003
+        let buffer = try Self.makeTransientPCMBuffer(
+            sampleRate: 48_000,
+            channels: 1,
+            frameCount: frameCount,
+            seed: 0x9E37_79B9_7F4A_7C15
+        )
+        guard let data = buffer.floatChannelData else {
+            XCTFail("Missing float channel data")
+            return
+        }
+        let samples = Array(UnsafeBufferPointer(start: data[0], count: frameCount))
+
+        let expected = try monolithicConvertBuffer(buffer)
+        let chunked = try audioConverter.resample(samples, from: 48_000)
+
+        assertBitIdentical(chunked, expected, "Chunked resample(_:from:) must match monolithic AVAudioConverter")
+    }
+
+    func testConcurrentConvertBufferOnSharedConverter() async throws {
+        struct ConcurrentCase: Sendable {
+            let sampleRate: Double
+            let channels: AVAudioChannelCount
+            let frameCount: Int
+            let seed: UInt64
+            let expected: [Float]
+        }
+
+        struct ConcurrentOutcome: Sendable {
+            let caseIndex: Int
+            let iteration: Int
+            let identical: Bool
+            let actualCount: Int
+            let expectedCount: Int
+        }
+
+        let specs: [(Double, AVAudioChannelCount, Int, UInt64)] = [
+            (48_000, 1, 24_011, 0x1111_2222_3333_4444),
+            (48_000, 1, 19_207, 0x2222_3333_4444_5555),
+            (48_000, 2, 24_013, 0x3333_4444_5555_6666),
+            (48_000, 2, 18_503, 0x4444_5555_6666_7777),
+            (44_100, 2, 22_051, 0x5555_6666_7777_8888),
+            (44_100, 2, 17_777, 0x6666_7777_8888_9999),
+            (16_000, 2, 8_017, 0x7777_8888_9999_AAAA),
+            (8_000, 1, 4_019, 0x8888_9999_AAAA_BBBB),
+        ]
+
+        var cases: [ConcurrentCase] = []
+        cases.reserveCapacity(specs.count)
+        for (rate, channels, frames, seed) in specs {
+            let buffer = try Self.makeTransientPCMBuffer(
+                sampleRate: rate,
+                channels: channels,
+                frameCount: frames,
+                seed: seed
+            )
+            let expected = try monolithicConvertBuffer(buffer)
+            cases.append(
+                ConcurrentCase(
+                    sampleRate: rate,
+                    channels: channels,
+                    frameCount: frames,
+                    seed: seed,
+                    expected: expected
+                )
+            )
+        }
+
+        let sharedConverter = AudioConverter()
+        let iterationsPerTask = 6
+
+        let outcomes = try await withThrowingTaskGroup(of: [ConcurrentOutcome].self) { group in
+            for (caseIndex, testCase) in cases.enumerated() {
+                group.addTask {
+                    var taskOutcomes: [ConcurrentOutcome] = []
+                    taskOutcomes.reserveCapacity(iterationsPerTask)
+                    for iteration in 0..<iterationsPerTask {
+                        let buffer = try Self.makeTransientPCMBuffer(
+                            sampleRate: testCase.sampleRate,
+                            channels: testCase.channels,
+                            frameCount: testCase.frameCount,
+                            seed: testCase.seed
+                        )
+                        let actual = try sharedConverter.resampleBuffer(buffer)
+                        let identical = Self.isBitIdentical(actual, testCase.expected)
+                        taskOutcomes.append(
+                            ConcurrentOutcome(
+                                caseIndex: caseIndex,
+                                iteration: iteration,
+                                identical: identical,
+                                actualCount: actual.count,
+                                expectedCount: testCase.expected.count
+                            )
+                        )
+                    }
+                    return taskOutcomes
+                }
+            }
+
+            var allOutcomes: [ConcurrentOutcome] = []
+            for try await batch in group {
+                allOutcomes.append(contentsOf: batch)
+            }
+            return allOutcomes
+        }
+
+        XCTAssertEqual(outcomes.count, cases.count * iterationsPerTask)
+        for outcome in outcomes {
+            XCTAssertEqual(
+                outcome.actualCount,
+                outcome.expectedCount,
+                "Concurrent case \(outcome.caseIndex) iter \(outcome.iteration): count mismatch"
+            )
+            XCTAssertTrue(
+                outcome.identical,
+                "Concurrent case \(outcome.caseIndex) iter \(outcome.iteration): output diverged from monolithic reference"
+            )
         }
     }
 }

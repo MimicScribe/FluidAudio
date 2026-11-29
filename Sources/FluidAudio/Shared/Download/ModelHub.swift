@@ -131,10 +131,18 @@ public enum ModelHub {
             }
 
             logger.warning("First load failed: \(error.localizedDescription)")
-            logger.info("Deleting cache and re-downloading…")
             let repoPath = directory.appendingPathComponent(repo.folderName)
+            let required = ModelNames.getRequiredModelNames(for: repo, variant: variant)
+                .union(modelNames)
 
-            ModelCache.purgeCorruptedCache(at: repoPath)
+            if shouldPurgeOnLoadFailure(at: repoPath, requiredFiles: required) {
+                logger.info("Deleting cache and re-downloading…")
+                ModelCache.purgeCorruptedCache(at: repoPath)
+            } else {
+                logger.info(
+                    "Incomplete or partial download detected at \(repoPath.path); preserving cache to resume…"
+                )
+            }
 
             do {
                 return try await loadModelsOnce(
@@ -143,14 +151,23 @@ public enum ModelHub {
                     config: config, progressHandler: progressHandler)
             } catch let retryError {
                 if !RetryPolicy.isCancellation(retryError) {
-                    let required = ModelNames.getRequiredModelNames(for: repo, variant: variant)
-                        .union(modelNames)
                     await logLoadFailureSizeDiagnosis(
                         repo, directory: directory, requiredFiles: required)
                 }
                 throw retryError
             }
         }
+    }
+
+    /// Whether a failed load should purge `repoPath` before retrying (#1090).
+    /// Returns `false` when interrupted `.partial` staging files or incomplete
+    /// required files exist — preserving the cache so `FileDownloader` can
+    /// resume via HTTP `Range`/`If-Range` instead of wiping hundreds of MB.
+    /// Only returns `true` when every required file was complete on disk yet
+    /// loading still failed.
+    static func shouldPurgeOnLoadFailure(at repoPath: URL, requiredFiles: Set<String>) -> Bool {
+        !ModelCache.containsPartialDownload(at: repoPath)
+            && ModelCache.incompleteFiles(at: repoPath, requiredFiles: requiredFiles).isEmpty
     }
     /// Distinguish the two look-alike load-failure classes from the #819
     /// discussion: CoreML's "Unable to load model" reads the same whether
@@ -242,6 +259,24 @@ public enum ModelHub {
         progressHandler: ProgressHandler? = nil,
         load: @Sendable () async throws -> T
     ) async throws -> T {
+        try await loadWithRecovery(
+            repo, directory: directory, requiredFiles: requiredFiles,
+            variant: variant, config: config, progressHandler: progressHandler,
+            configuration: nil, load: load)
+    }
+
+    /// Internal seam: `configuration` overrides the download transport so tests
+    /// can drive cache-recovery paths with a stub `URLProtocol`.
+    static func loadWithRecovery<T: Sendable>(
+        _ repo: Repo,
+        directory: URL,
+        requiredFiles: Set<String>,
+        variant: String? = nil,
+        config: DownloadConfig = .default,
+        progressHandler: ProgressHandler? = nil,
+        configuration: URLSessionConfiguration?,
+        load: @Sendable () async throws -> T
+    ) async throws -> T {
         await SystemInfo.logOnce(using: logger)
         let repoPath = directory.appendingPathComponent(repo.folderName)
         let additionalModelNames = requiredFiles.subtracting(
@@ -264,7 +299,8 @@ public enum ModelHub {
                 repo, to: directory, variant: variant,
                 additionalModelNames: additionalModelNames,
                 config: config,
-                progressHandler: progressHandler)
+                progressHandler: progressHandler,
+                configuration: configuration)
         }
 
         try await ensureCacheComplete()
@@ -293,8 +329,14 @@ public enum ModelHub {
             }
 
             logger.warning("First load failed: \(error.localizedDescription)")
-            logger.info("Deleting cache and re-downloading…")
-            ModelCache.purgeCorruptedCache(at: repoPath)
+            if shouldPurgeOnLoadFailure(at: repoPath, requiredFiles: requiredFiles) {
+                logger.info("Deleting cache and re-downloading…")
+                ModelCache.purgeCorruptedCache(at: repoPath)
+            } else {
+                logger.info(
+                    "Incomplete or partial download detected at \(repoPath.path); preserving cache to resume…"
+                )
+            }
 
             try await ensureCacheComplete()
             do {
@@ -332,17 +374,17 @@ public enum ModelHub {
         let effectiveModels = requiredModels.union(extraModelNames)
         let reporter = ProgressReporter(handler: progressHandler, downloadPhaseWeight: 0.5)
 
-        if !ModelCache.allModelsExist(at: repoPath, models: effectiveModels) {
+        let incomplete = ModelCache.incompleteFiles(at: repoPath, requiredFiles: effectiveModels)
+        if !incomplete.isEmpty {
             // In offline mode surface a typed error listing the
-            // missing files instead of attempting a HuggingFace fetch.
+            // missing or incomplete files instead of attempting a HuggingFace fetch.
             if offlineMode {
-                let missing = ModelCache.missingModels(at: repoPath, models: effectiveModels)
                 logger.error(
-                    "Offline mode: required models missing at \(repoPath.path): \(missing)"
+                    "Offline mode: required models missing or incomplete at \(repoPath.path): \(incomplete)"
                 )
-                throw DownloadError.modelMissing(repo: repo.folderName, missing: missing)
+                throw DownloadError.modelMissing(repo: repo.folderName, missing: incomplete)
             }
-            logger.info("Models not found in cache at \(repoPath.path)")
+            logger.info("Models missing or incomplete in cache at \(repoPath.path): \(incomplete)")
             try await download(
                 repo, to: directory, variant: variant,
                 additionalModelNames: extraModelNames,

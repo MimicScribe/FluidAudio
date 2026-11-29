@@ -80,7 +80,8 @@ enum ModelCache {
     }
 
     /// Validate the on-disk shape of a compiled CoreML model before loading:
-    /// it must be a directory containing `coremldata.bin`.
+    /// it must be a directory containing a non-empty `coremldata.bin` and no
+    /// leftover `*.partial` download staging files.
     static func validateCompiledModelLayout(at modelPath: URL, name: String) throws {
         guard FileManager.default.fileExists(atPath: modelPath.path) else {
             throw CocoaError(
@@ -114,26 +115,51 @@ enum ModelCache {
                     NSLocalizedDescriptionKey: "Missing coremldata.bin in model: \(name)",
                 ])
         }
+
+        let coremlDataSize =
+            ((try? FileManager.default.attributesOfItem(atPath: coremlDataPath.path))?[.size]
+            as? NSNumber)?.int64Value ?? 0
+        guard coremlDataSize > 0 else {
+            logger.error("Empty coremldata.bin in \(name)")
+            throw CocoaError(
+                .fileReadCorruptFile,
+                userInfo: [
+                    NSFilePathErrorKey: coremlDataPath.path,
+                    NSLocalizedDescriptionKey: "Empty coremldata.bin in model: \(name)",
+                ])
+        }
+
+        if containsPartialDownload(at: modelPath) {
+            logger.error("Incomplete download (.partial file present) in \(name)")
+            throw CocoaError(
+                .fileReadCorruptFile,
+                userInfo: [
+                    NSFilePathErrorKey: modelPath.path,
+                    NSLocalizedDescriptionKey:
+                        "Incomplete download (.partial file present) in model: \(name)",
+                ])
+        }
     }
 
     /// The subset of `requiredFiles` that is missing or not load-ready under
     /// `repoPath`, sorted for stable error reporting. Compiled bundles
-    /// (`.mlmodelc`) must pass `validateCompiledModelLayout` and contain no
-    /// `*.partial` download staging file; plain files must exist.
+    /// (`.mlmodelc`) must pass `validateCompiledModelLayout` (which checks
+    /// directory shape, non-empty `coremldata.bin`, and absence of `*.partial`
+    /// download staging files); plain files must exist.
     ///
-    /// This is the cache-validity check behind `ModelHub.loadWithRecovery`.
+    /// This is the cache-validity check behind `ModelHub.loadModels` and
+    /// `ModelHub.loadWithRecovery`.
     /// A bare directory-existence check passes for a bundle whose download
     /// was interrupted mid-weights — leaving `weights/weight.bin.partial`
     /// and no root `coremldata.bin` — which then fails every subsequent
     /// `MLModel.load` while the downloader believes the cache is warm
-    /// (issue #819). This check reports such a bundle as incomplete so the
-    /// downloader re-runs and resumes the partial file.
+    /// (issue #819, #1150). This check reports such a bundle as incomplete so
+    /// the downloader re-runs and resumes the partial file.
     static func incompleteFiles(at repoPath: URL, requiredFiles: Set<String>) -> [String] {
         requiredFiles.filter { file in
             let path = repoPath.appendingPathComponent(file)
             if file.hasSuffix(".mlmodelc") {
-                guard (try? validateCompiledModelLayout(at: path, name: file)) != nil else { return true }
-                return containsPartialDownload(at: path)
+                return (try? validateCompiledModelLayout(at: path, name: file)) == nil
             }
             return !FileManager.default.fileExists(atPath: path.path)
         }.sorted()

@@ -180,9 +180,10 @@ public struct Nemotron3Models {
         // serving the old model indefinitely with no error.
         try discardStaleCache(at: repoDirectory)
 
-        // A compiled bundle is complete once its manifest is on disk; partial downloads
-        // resume file-by-file inside `download(subdirectory:)`.
-        if !fm.fileExists(atPath: modelURL.appendingPathComponent("coremldata.bin").path) {
+        // A compiled bundle is complete once its layout is valid (non-empty coremldata.bin
+        // and no leftover .partial files); partial downloads resume file-by-file inside
+        // `download(subdirectory:)`.
+        if !ModelCache.isCacheComplete(at: repoDirectory, requiredFiles: [bundlePath]) {
             logger.info("Downloading \(bundlePath) from \(repo.remotePath)...")
             try await ModelHub.download(
                 repo, subdirectory: bundlePath, to: repoDirectory, progressHandler: progressHandler)

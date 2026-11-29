@@ -10,11 +10,102 @@ import os
 /// Implementation notes:
 /// - Uses `AVAudioConverter` for all sample-rate, sample-format, and channel-count conversions.
 /// - Avoids any manual resampling; only raw sample extraction occurs after conversion.
-/// - Creates a new converter for each operation (stateless).
+/// - Pools `AVAudioConverter` instances by format pair (reset on check-in) so serial callers
+///   reuse converters while concurrent callers never share mutable converter state.
 final public class AudioConverter: Sendable {
+    private struct FormatDescriptor: Hashable, Sendable {
+        let sampleRate: Double
+        let channelCount: AVAudioChannelCount
+        let commonFormatRawValue: UInt
+        let isInterleaved: Bool
+
+        init(_ format: AVAudioFormat) {
+            self.sampleRate = format.sampleRate
+            self.channelCount = format.channelCount
+            self.commonFormatRawValue = format.commonFormat.rawValue
+            self.isInterleaved = format.isInterleaved
+        }
+    }
+
+    private struct ConverterKey: Hashable, Sendable {
+        let input: FormatDescriptor
+        let output: FormatDescriptor
+    }
+
+    private final class ConverterPool: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pool: [ConverterKey: [AVAudioConverter]] = [:]
+        private let maxPerKey = 8
+        private let maxKeys = 16
+
+        func checkout(
+            from inputFormat: AVAudioFormat,
+            to outputFormat: AVAudioFormat,
+            configure: (AVAudioConverter) -> Void
+        ) throws -> AVAudioConverter {
+            let canPool =
+                inputFormat.commonFormat != .otherFormat
+                && outputFormat.commonFormat != .otherFormat
+            if canPool {
+                let key = ConverterKey(
+                    input: FormatDescriptor(inputFormat),
+                    output: FormatDescriptor(outputFormat)
+                )
+                lock.lock()
+                let cached = pool[key]?.popLast()
+                if pool[key]?.isEmpty == true {
+                    pool.removeValue(forKey: key)
+                }
+                lock.unlock()
+                if let converter = cached {
+                    return converter
+                }
+            }
+
+            guard let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
+                throw AudioConverterError.failedToCreateConverter
+            }
+            configure(converter)
+            return converter
+        }
+
+        func returnConverter(
+            _ converter: AVAudioConverter,
+            from inputFormat: AVAudioFormat,
+            to outputFormat: AVAudioFormat
+        ) {
+            guard
+                inputFormat.commonFormat != .otherFormat,
+                outputFormat.commonFormat != .otherFormat
+            else {
+                return
+            }
+            converter.reset()
+            let key = ConverterKey(
+                input: FormatDescriptor(inputFormat),
+                output: FormatDescriptor(outputFormat)
+            )
+            lock.lock()
+            defer { lock.unlock() }
+            if pool[key] == nil, pool.count >= maxKeys, let evictKey = pool.keys.first {
+                pool.removeValue(forKey: evictKey)
+            }
+            if (pool[key]?.count ?? 0) < maxPerKey {
+                pool[key, default: []].append(converter)
+            }
+        }
+    }
+
+    private struct FileReadState: Sendable {
+        var reachedEOF = false
+        var readAnything = false
+        var readError: Error?
+    }
+
     private let logger = AppLogger(category: "AudioConverter")
     private let targetFormat: AVAudioFormat
     private let debug: Bool
+    private let converterPool = ConverterPool()
 
     /// Public initializer so external modules (e.g. CLI) can construct the converter
     /// - Parameters:
@@ -91,40 +182,15 @@ final public class AudioConverter: Sendable {
     public func resampleAudioFile(_ url: URL) throws -> [Float] {
         let audioFile = try AVAudioFile(forReading: url)
         let format = audioFile.processingFormat
-        let chunkSize = max(4096, Int(format.sampleRate))
-        var monoSamples: [Float] = []
-        monoSamples.reserveCapacity(Int(audioFile.length))
+        guard audioFile.length > 0 else { return [] }
 
-        while audioFile.framePosition < audioFile.length {
-            let remaining = Int(audioFile.length - audioFile.framePosition)
-            let framesToRead = AVAudioFrameCount(min(chunkSize, remaining))
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: framesToRead) else {
-                throw AudioConverterError.failedToCreateBuffer
-            }
-            do {
-                try audioFile.read(into: buffer)
-            } catch {
-                // AVAudioFile.length is an ESTIMATE for packetized formats
-                // (MP3/AAC): encoder delay/padding accounting can overshoot the
-                // decodable stream by a few hundred frames, and reading the
-                // phantom tail throws a contract-breaking nilError
-                // (Foundation._GenericObjCError 0) instead of returning an
-                // empty buffer. Everything decodable is already in hand —
-                // treat a failed read after real audio as EOF rather than
-                // failing the whole file. A throw on the FIRST read is a
-                // genuinely unreadable file and still propagates.
-                if monoSamples.isEmpty {
-                    throw error
-                }
-                break
-            }
-            if buffer.frameLength == 0 {
-                break
-            }
-            monoSamples.append(contentsOf: try extractMonoFloat32(from: buffer))
+        let chunkSize = max(4096, Int(format.sampleRate))
+
+        if format.sampleRate == targetFormat.sampleRate {
+            return try readAudioFileSameSampleRate(audioFile, format: format, chunkSize: chunkSize)
         }
 
-        return try resample(monoSamples, from: format.sampleRate)
+        return try streamResampleAudioFile(audioFile, format: format, chunkSize: chunkSize)
     }
 
     /// Convert an audio file path to target sample rate mono Float32 samples.
@@ -138,66 +204,57 @@ final public class AudioConverter: Sendable {
 
     // MARK: - Private Helpers
 
-    /// Resample using AVAudioConverter with raw float arrays
-    private func resampleWithAVAudio(
-        _ samples: [Float], from inputRate: Double, to outputRate: Double
+    /// Fast path for `resampleAudioFile` when the file already matches `targetFormat.sampleRate`.
+    /// Reuses a single read buffer (and, when multi-channel or non-Float32, a single mono converter
+    /// and mono output buffer) across all chunks.
+    private func readAudioFileSameSampleRate(
+        _ audioFile: AVAudioFile,
+        format: AVAudioFormat,
+        chunkSize: Int
     ) throws -> [Float] {
-        // Create input format and buffer
-        guard
-            let inputFormat = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: inputRate,
-                channels: 1,
-                interleaved: false
-            )
-        else {
-            throw AudioConverterError.failedToCreateSourceFormat
-        }
-
-        guard
-            let inputBuffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: AVAudioFrameCount(samples.count))
-        else {
+        let inputChunkFrames = AVAudioFrameCount(min(Int64(chunkSize), audioFile.length))
+        guard let readBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: inputChunkFrames) else {
             throw AudioConverterError.failedToCreateBuffer
         }
-        inputBuffer.frameLength = AVAudioFrameCount(samples.count)
 
-        // Copy samples into buffer
-        if let channelData = inputBuffer.floatChannelData {
-            samples.withUnsafeBufferPointer { src in
-                memcpy(channelData[0], src.baseAddress!, samples.count * MemoryLayout<Float>.stride)
+        var monoSamples: [Float] = []
+        monoSamples.reserveCapacity(Int(audioFile.length))
+
+        let isMonoFloat32 =
+            format.channelCount == 1
+            && format.commonFormat == .pcmFormatFloat32
+            && !format.isInterleaved
+
+        if isMonoFloat32 {
+            while audioFile.framePosition < audioFile.length {
+                let remaining = audioFile.length - audioFile.framePosition
+                let framesToRead = AVAudioFrameCount(min(Int64(inputChunkFrames), remaining))
+                readBuffer.frameLength = 0
+                do {
+                    try audioFile.read(into: readBuffer, frameCount: framesToRead)
+                } catch {
+                    // AVAudioFile.length is an ESTIMATE for packetized formats
+                    // (MP3/AAC): encoder delay/padding accounting can overshoot the
+                    // decodable stream by a few hundred frames, and reading the
+                    // phantom tail throws a contract-breaking nilError
+                    // (Foundation._GenericObjCError 0) instead of returning an
+                    // empty buffer. Everything decodable is already in hand —
+                    // treat a failed read after real audio as EOF rather than
+                    // failing the whole file. A throw on the FIRST read is a
+                    // genuinely unreadable file and still propagates.
+                    if monoSamples.isEmpty {
+                        throw error
+                    }
+                    break
+                }
+                if readBuffer.frameLength == 0 {
+                    break
+                }
+                appendFloatSamples(from: readBuffer, to: &monoSamples)
             }
+            return monoSamples
         }
 
-        // Create output format
-        guard
-            let outputFormat = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: outputRate,
-                channels: 1,
-                interleaved: false
-            )
-        else {
-            throw AudioConverterError.failedToCreateSourceFormat
-        }
-
-        return try convertBuffer(inputBuffer, to: outputFormat)
-    }
-
-    /// Extract mono Float32 samples from a buffer (mixing channels if needed)
-    private func extractMonoFloat32(from buffer: AVAudioPCMBuffer) throws -> [Float] {
-        let format = buffer.format
-        let frameCount = Int(buffer.frameLength)
-
-        guard frameCount > 0 else { return [] }
-
-        // If already mono Float32 non-interleaved, fast path
-        if format.channelCount == 1 && format.commonFormat == .pcmFormatFloat32 && !format.isInterleaved {
-            guard let channelData = buffer.floatChannelData else { return [] }
-            return Array(UnsafeBufferPointer(start: channelData[0], count: frameCount))
-        }
-
-        // Need to convert to mono Float32
-        // Create intermediate format (mono Float32 at original sample rate)
         guard
             let monoFormat = AVAudioFormat(
                 commonFormat: .pcmFormatFloat32,
@@ -209,39 +266,371 @@ final public class AudioConverter: Sendable {
             throw AudioConverterError.failedToCreateSourceFormat
         }
 
-        // Use AVAudioConverter for channel mixing (same sample rate, no resampling needed)
-        guard let converter = AVAudioConverter(from: format, to: monoFormat) else {
-            throw AudioConverterError.failedToCreateConverter
-        }
-
-        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: buffer.frameCapacity) else {
+        guard let monoOutputBuffer = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: inputChunkFrames) else {
             throw AudioConverterError.failedToCreateBuffer
         }
 
-        let provided = OSAllocatedUnfairLock(initialState: false)
-        let inputBlock: AVAudioConverterInputBlock = { _, status in
-            let wasProvided = provided.withLock { state -> Bool in
-                if state { return true }
-                state = true
-                return false
+        let monoConverter: AVAudioConverter?
+        var shouldReturnConverter = false
+        if format.channelCount <= 2 {
+            monoConverter = try converterPool.checkout(
+                from: format,
+                to: monoFormat,
+                configure: configure(converter:)
+            )
+            shouldReturnConverter = true
+        } else {
+            // Match `streamResampleAudioFile` and `convertBuffer`: route >2ch directly to `mixChannelsToMono`.
+            monoConverter = nil
+        }
+        defer {
+            if shouldReturnConverter, let converter = monoConverter {
+                converterPool.returnConverter(converter, from: format, to: monoFormat)
             }
-            if !wasProvided {
-                status.pointee = .haveData
-                return buffer
+        }
+
+        var hasConvertedChunk = false
+        while audioFile.framePosition < audioFile.length {
+            let remaining = audioFile.length - audioFile.framePosition
+            let framesToRead = AVAudioFrameCount(min(Int64(inputChunkFrames), remaining))
+            readBuffer.frameLength = 0
+            do {
+                try audioFile.read(into: readBuffer, frameCount: framesToRead)
+            } catch {
+                // Same packetized phantom-tail EOF contract as above.
+                if monoSamples.isEmpty {
+                    throw error
+                }
+                break
+            }
+            if readBuffer.frameLength == 0 {
+                break
+            }
+
+            if let converter = monoConverter {
+                if hasConvertedChunk {
+                    converter.reset()
+                }
+                hasConvertedChunk = true
+
+                let provided = OSAllocatedUnfairLock(initialState: false)
+                let inputBlock: AVAudioConverterInputBlock = { _, status in
+                    let wasProvided = provided.withLock { state -> Bool in
+                        if state { return true }
+                        state = true
+                        return false
+                    }
+                    if !wasProvided {
+                        status.pointee = .haveData
+                        return readBuffer
+                    } else {
+                        status.pointee = .endOfStream
+                        return nil
+                    }
+                }
+
+                var error: NSError?
+                while true {
+                    monoOutputBuffer.frameLength = 0
+                    let status = converter.convert(
+                        to: monoOutputBuffer,
+                        error: &error,
+                        withInputFrom: inputBlock
+                    )
+                    guard status != .error else {
+                        shouldReturnConverter = false
+                        throw AudioConverterError.conversionFailed(error)
+                    }
+                    appendFloatSamples(from: monoOutputBuffer, to: &monoSamples)
+                    if status == .endOfStream || status == .inputRanDry {
+                        break
+                    }
+                }
             } else {
+                Self.mixChannelsToMono(from: readBuffer, into: monoOutputBuffer)
+                appendFloatSamples(from: monoOutputBuffer, to: &monoSamples)
+            }
+        }
+
+        return monoSamples
+    }
+
+    /// Streaming resample path for `resampleAudioFile` when the file sample rate differs from
+    /// `targetFormat.sampleRate`. Streams chunks from `AVAudioFile` through ONE continuous
+    /// `AVAudioConverter` using a single reusable input buffer and a single reusable output buffer.
+    private func streamResampleAudioFile(
+        _ audioFile: AVAudioFile,
+        format: AVAudioFormat,
+        chunkSize: Int
+    ) throws -> [Float] {
+        let outputFormat: AVAudioFormat
+        if targetFormat.channelCount == 1
+            && targetFormat.commonFormat == .pcmFormatFloat32
+            && !targetFormat.isInterleaved
+        {
+            outputFormat = targetFormat
+        } else {
+            guard
+                let monoTarget = AVAudioFormat(
+                    commonFormat: .pcmFormatFloat32,
+                    sampleRate: targetFormat.sampleRate,
+                    channels: 1,
+                    interleaved: false
+                )
+            else {
+                throw AudioConverterError.failedToCreateSourceFormat
+            }
+            outputFormat = monoTarget
+        }
+
+        let inputChunkFrames = AVAudioFrameCount(min(Int64(chunkSize), audioFile.length))
+        guard let readBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: inputChunkFrames) else {
+            throw AudioConverterError.failedToCreateBuffer
+        }
+
+        // For >2 channels, mix down each chunk to mono Float32 before resampling since
+        // AVAudioConverter has limitations with >2 channels.
+        let converterInputFormat: AVAudioFormat
+        let monoInputBuffer: AVAudioPCMBuffer?
+        if format.channelCount > 2 {
+            guard
+                let monoFormat = AVAudioFormat(
+                    commonFormat: .pcmFormatFloat32,
+                    sampleRate: format.sampleRate,
+                    channels: 1,
+                    interleaved: false
+                ),
+                let monoBuf = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: inputChunkFrames)
+            else {
+                throw AudioConverterError.failedToCreateBuffer
+            }
+            converterInputFormat = monoFormat
+            monoInputBuffer = monoBuf
+        } else {
+            converterInputFormat = format
+            monoInputBuffer = nil
+        }
+
+        let converter = try converterPool.checkout(
+            from: converterInputFormat,
+            to: outputFormat,
+            configure: configure(converter:)
+        )
+        var shouldReturnConverter = false
+        defer {
+            if shouldReturnConverter {
+                converterPool.returnConverter(converter, from: converterInputFormat, to: outputFormat)
+            }
+        }
+
+        let sampleRateRatio = outputFormat.sampleRate / format.sampleRate
+        let estimatedTotalOutput = Int((Double(audioFile.length) * sampleRateRatio).rounded(.up))
+        let maxOutputChunk = max(4096, Int(outputFormat.sampleRate))
+        let estimatedChunkOutput = Int((Double(inputChunkFrames) * sampleRateRatio).rounded(.up)) + 1024
+        let outputChunkFrames = AVAudioFrameCount(min(maxOutputChunk, max(4096, estimatedChunkOutput)))
+        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: outputChunkFrames) else {
+            throw AudioConverterError.failedToCreateBuffer
+        }
+
+        var outputSamples: [Float] = []
+        if estimatedTotalOutput > 0 {
+            outputSamples.reserveCapacity(estimatedTotalOutput)
+        }
+
+        let readState = OSAllocatedUnfairLock(initialState: FileReadState())
+        let inputBlock: AVAudioConverterInputBlock = { _, status in
+            let alreadyEOF = readState.withLock { $0.reachedEOF }
+            if alreadyEOF || audioFile.framePosition >= audioFile.length {
+                readState.withLock { $0.reachedEOF = true }
                 status.pointee = .endOfStream
                 return nil
             }
+
+            let remaining = audioFile.length - audioFile.framePosition
+            let framesToRead = AVAudioFrameCount(min(Int64(inputChunkFrames), remaining))
+            readBuffer.frameLength = 0
+            do {
+                try audioFile.read(into: readBuffer, frameCount: framesToRead)
+            } catch {
+                // AVAudioFile.length is an ESTIMATE for packetized formats
+                // (MP3/AAC): encoder delay/padding accounting can overshoot the
+                // decodable stream by a few hundred frames, and reading the
+                // phantom tail throws a contract-breaking nilError
+                // (Foundation._GenericObjCError 0) instead of returning an
+                // empty buffer. Everything decodable is already in hand —
+                // treat a failed read after real audio as EOF rather than
+                // failing the whole file. A throw on the FIRST read is a
+                // genuinely unreadable file and still propagates.
+                readState.withLock { state in
+                    if !state.readAnything {
+                        state.readError = error
+                    }
+                    state.reachedEOF = true
+                }
+                status.pointee = .endOfStream
+                return nil
+            }
+
+            if readBuffer.frameLength == 0 {
+                readState.withLock { $0.reachedEOF = true }
+                status.pointee = .endOfStream
+                return nil
+            }
+
+            readState.withLock { $0.readAnything = true }
+
+            if let monoBuf = monoInputBuffer {
+                Self.mixChannelsToMono(from: readBuffer, into: monoBuf)
+                status.pointee = .haveData
+                return monoBuf
+            }
+
+            status.pointee = .haveData
+            return readBuffer
+        }
+
+        var conversionError: NSError?
+        while true {
+            outputBuffer.frameLength = 0
+            let status = converter.convert(
+                to: outputBuffer,
+                error: &conversionError,
+                withInputFrom: inputBlock
+            )
+
+            if let readError = readState.withLock({ $0.readError }) {
+                throw readError
+            }
+            guard status != .error else {
+                throw AudioConverterError.conversionFailed(conversionError)
+            }
+
+            appendFloatSamples(from: outputBuffer, to: &outputSamples)
+
+            if status == .endOfStream {
+                break
+            }
+            if status == .inputRanDry && readState.withLock({ $0.reachedEOF }) {
+                break
+            }
+        }
+
+        shouldReturnConverter = true
+        return outputSamples
+    }
+
+    /// Resample using AVAudioConverter with raw float arrays, chunking large inputs through
+    /// ONE continuous converter so multi-hour arrays never overflow `AVAudioFrameCount`.
+    private func resampleWithAVAudio(
+        _ samples: [Float], from inputRate: Double, to outputRate: Double
+    ) throws -> [Float] {
+        guard !samples.isEmpty else { return [] }
+
+        guard
+            let inputFormat = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: inputRate,
+                channels: 1,
+                interleaved: false
+            ),
+            let outputFormat = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: outputRate,
+                channels: 1,
+                interleaved: false
+            )
+        else {
+            throw AudioConverterError.failedToCreateSourceFormat
+        }
+
+        let converter = try converterPool.checkout(
+            from: inputFormat,
+            to: outputFormat,
+            configure: configure(converter:)
+        )
+        var shouldReturnConverter = false
+        defer {
+            if shouldReturnConverter {
+                converterPool.returnConverter(converter, from: inputFormat, to: outputFormat)
+            }
+        }
+
+        let maxChunkFrames = 65_536
+        let inputChunkFrames = min(samples.count, maxChunkFrames)
+        guard
+            let inputBuffer = AVAudioPCMBuffer(
+                pcmFormat: inputFormat,
+                frameCapacity: AVAudioFrameCount(inputChunkFrames)
+            ),
+            inputBuffer.floatChannelData != nil
+        else {
+            throw AudioConverterError.failedToCreateBuffer
+        }
+
+        let sampleRateRatio = outputRate / inputRate
+        let estimatedTotalOutput = Int((Double(samples.count) * sampleRateRatio).rounded(.up))
+        let estimatedChunkOutput = Int((Double(inputChunkFrames) * sampleRateRatio).rounded(.up)) + 1024
+        let outputChunkFrames = AVAudioFrameCount(min(maxChunkFrames, max(4096, estimatedChunkOutput)))
+        guard
+            let outputBuffer = AVAudioPCMBuffer(
+                pcmFormat: outputFormat,
+                frameCapacity: outputChunkFrames
+            )
+        else {
+            throw AudioConverterError.failedToCreateBuffer
+        }
+
+        var outputSamples: [Float] = []
+        if estimatedTotalOutput > 0 {
+            outputSamples.reserveCapacity(estimatedTotalOutput)
+        }
+
+        let totalCount = samples.count
+        let cursor = OSAllocatedUnfairLock(initialState: 0)
+        let inputBlock: AVAudioConverterInputBlock = { _, status in
+            let slice: (start: Int, count: Int) = cursor.withLock { offset in
+                guard offset < totalCount else {
+                    return (totalCount, 0)
+                }
+                let count = min(inputChunkFrames, totalCount - offset)
+                let start = offset
+                offset += count
+                return (start, count)
+            }
+            guard slice.count > 0 else {
+                status.pointee = .endOfStream
+                return nil
+            }
+            samples.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress, let dst = inputBuffer.floatChannelData else {
+                    return
+                }
+                memcpy(
+                    dst[0],
+                    base.advanced(by: slice.start),
+                    slice.count * MemoryLayout<Float>.stride
+                )
+            }
+            inputBuffer.frameLength = AVAudioFrameCount(slice.count)
+            status.pointee = .haveData
+            return inputBuffer
         }
 
         var error: NSError?
-        let status = converter.convert(to: outputBuffer, error: &error, withInputFrom: inputBlock)
-        guard status != .error else {
-            throw AudioConverterError.conversionFailed(error)
+        while true {
+            outputBuffer.frameLength = 0
+            let status = converter.convert(to: outputBuffer, error: &error, withInputFrom: inputBlock)
+            guard status != .error else {
+                throw AudioConverterError.conversionFailed(error)
+            }
+            appendFloatSamples(from: outputBuffer, to: &outputSamples)
+            if status == .endOfStream || status == .inputRanDry {
+                break
+            }
         }
 
-        guard let channelData = outputBuffer.floatChannelData else { return [] }
-        return Array(UnsafeBufferPointer(start: channelData[0], count: Int(outputBuffer.frameLength)))
+        shouldReturnConverter = true
+        return outputSamples
     }
 
     /// Convert a CMSampleBuffer to the target format
@@ -297,6 +686,8 @@ final public class AudioConverter: Sendable {
 
     /// Convert a buffer to the target format.
     private func convertBuffer(_ buffer: AVAudioPCMBuffer, to format: AVAudioFormat) throws -> [Float] {
+        guard buffer.frameLength > 0 else { return [] }
+
         let inputFormat = buffer.format
 
         // For >2 channels, use manual linear resampling since AVAudioConverter has limitations
@@ -304,24 +695,32 @@ final public class AudioConverter: Sendable {
             return try linearResample(buffer, to: format)
         }
 
-        guard let converter = AVAudioConverter(from: inputFormat, to: format) else {
-            throw AudioConverterError.failedToCreateConverter
-        }
-        configure(converter: converter)
-
-        // Estimate first pass capacity and allocate
-        let sampleRateRatio = format.sampleRate / inputFormat.sampleRate
-        let estimatedOutputFrames = AVAudioFrameCount((Double(buffer.frameLength) * sampleRateRatio).rounded(.up))
-
-        func makeOutputBuffer(_ capacity: AVAudioFrameCount) throws -> AVAudioPCMBuffer {
-            guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else {
-                throw AudioConverterError.failedToCreateBuffer
+        let converter = try converterPool.checkout(
+            from: inputFormat,
+            to: format,
+            configure: configure(converter:)
+        )
+        var shouldReturnConverter = false
+        defer {
+            if shouldReturnConverter {
+                converterPool.returnConverter(converter, from: inputFormat, to: format)
             }
-            return out
+        }
+
+        // Estimate output capacity and allocate a single reusable output buffer
+        let sampleRateRatio = format.sampleRate / inputFormat.sampleRate
+        let estimatedOutputCount = Int((Double(buffer.frameLength) * sampleRateRatio).rounded(.up))
+        let maxOutChunkFrames = 65_536
+        let outCapacity = AVAudioFrameCount(min(maxOutChunkFrames, max(4096, estimatedOutputCount)))
+
+        guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: outCapacity) else {
+            throw AudioConverterError.failedToCreateBuffer
         }
 
         var aggregated: [Float] = []
-        aggregated.reserveCapacity(Int(estimatedOutputFrames))
+        if estimatedOutputCount > 0 {
+            aggregated.reserveCapacity(estimatedOutputCount)
+        }
 
         // AVAudioConverter consumes this input block synchronously within convert(...),
         // but Swift 6 rejects mutation of captured vars in this callback.
@@ -344,25 +743,21 @@ final public class AudioConverter: Sendable {
         var error: NSError?
         let inputSampleCount = Int(buffer.frameLength)
 
-        // First pass: convert main data
-        let firstOut = try makeOutputBuffer(estimatedOutputFrames)
-        let firstStatus = converter.convert(to: firstOut, error: &error, withInputFrom: inputBlock)
-        guard firstStatus != .error else { throw AudioConverterError.conversionFailed(error) }
-        if firstOut.frameLength > 0 { aggregated.append(contentsOf: extractFloatArray(from: firstOut)) }
-
-        // Drain remaining frames until EOS
+        // Drain converted frames until EOS reusing a single output buffer
         while true {
-            let out = try makeOutputBuffer(4096)
+            out.frameLength = 0
             let status = converter.convert(to: out, error: &error, withInputFrom: inputBlock)
             guard status != .error else { throw AudioConverterError.conversionFailed(error) }
-            if out.frameLength > 0 { aggregated.append(contentsOf: extractFloatArray(from: out)) }
-            if status == .endOfStream { break }
+            appendFloatSamples(from: out, to: &aggregated)
+            if status == .endOfStream || status == .inputRanDry { break }
         }
 
+        shouldReturnConverter = true
         let outputSampleCount = aggregated.count
         if debug {
+            let ratio = inputSampleCount > 0 ? Double(outputSampleCount) / Double(inputSampleCount) : 0
             logger.debug(
-                "Audio conversion: \(inputSampleCount) samples → \(outputSampleCount) samples, ratio: \(Double(outputSampleCount)/Double(inputSampleCount))"
+                "Audio conversion: \(inputSampleCount) samples → \(outputSampleCount) samples, ratio: \(ratio)"
             )
         }
 
@@ -466,6 +861,44 @@ final public class AudioConverter: Sendable {
             initialized = frameCount
         }
         return out
+    }
+
+    /// Append mono Float32 samples directly from a PCM buffer into an existing array without
+    /// allocating an intermediate `[Float]`.
+    private func appendFloatSamples(from buffer: AVAudioPCMBuffer, to destination: inout [Float]) {
+        guard let channelData = buffer.floatChannelData else { return }
+        let frameCount = Int(buffer.frameLength)
+        guard frameCount > 0 else { return }
+        assert(buffer.format.channelCount == 1, "appendFloatSamples expects mono buffers")
+        destination.append(contentsOf: UnsafeBufferPointer(start: channelData[0], count: frameCount))
+    }
+
+    /// Mix down a multi-channel non-interleaved Float32 buffer to mono by averaging channels.
+    private static func mixChannelsToMono(
+        from source: AVAudioPCMBuffer,
+        into destination: AVAudioPCMBuffer
+    ) {
+        let frameCount = Int(source.frameLength)
+        let channelCount = Int(source.format.channelCount)
+        guard
+            frameCount > 0,
+            channelCount > 0,
+            let srcData = source.floatChannelData,
+            let dstData = destination.floatChannelData
+        else {
+            destination.frameLength = 0
+            return
+        }
+        let weight = 1.0 / Float(channelCount)
+        let dst = dstData[0]
+        for frame in 0..<frameCount {
+            var sum: Float = 0
+            for channel in 0..<channelCount {
+                sum += srcData[channel][frame]
+            }
+            dst[frame] = sum * weight
+        }
+        destination.frameLength = source.frameLength
     }
 
 }

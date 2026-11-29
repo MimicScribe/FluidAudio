@@ -43,7 +43,12 @@ enum FileDownloader {
         onBytes: (@Sendable (Int64, Int64) -> Void)? = nil
     ) async throws -> Outcome {
         if FileManager.default.fileExists(atPath: destination.path) {
-            return .alreadyPresent
+            if file.size <= 0 || fileSize(at: destination) > 0 {
+                return .alreadyPresent
+            }
+            logger.warning(
+                "Existing file \(file.path) is empty (expected \(file.size) bytes); re-downloading")
+            try? FileManager.default.removeItem(at: destination)
         }
 
         let parentDir = destination.deletingLastPathComponent()
@@ -224,19 +229,19 @@ enum FileDownloader {
             onProgress: onProgress,
             onResponse: onResponse
         )
-        // Dedicated session with delegate — one per download to avoid cross-talk.
-        // One session per download to avoid delegate cross-talk; the
-        // configuration comes from the shared HFClient session.
-        let session = URLSession(
-            configuration: configuration ?? HFClient.session.configuration,
-            delegate: delegate,
-            delegateQueue: nil
-        )
-        defer { session.finishTasksAndInvalidate() }
+        // Reuse HFClient.session on the production path so concurrent downloads
+        // share connection pooling without spinning up a URLSession per file.
+        // Per-task `task.delegate` isolates callbacks across concurrent tasks
+        // while keeping `didFinishCollecting` wired to `NetworkActivity.report`.
+        let session = configuration.map { URLSession(configuration: $0) } ?? HFClient.session
+        defer {
+            if configuration != nil { session.finishTasksAndInvalidate() }
+        }
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let task = session.dataTask(with: request)
+                task.delegate = delegate
                 delegate.attach(continuation: continuation, task: task)
                 task.resume()
             }
