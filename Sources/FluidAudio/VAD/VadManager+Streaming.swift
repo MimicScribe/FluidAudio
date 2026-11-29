@@ -7,6 +7,15 @@ extension VadManager {
         VadStreamState.initial()
     }
 
+    /// Process a slice of 16kHz mono audio in 4096-sample chunks, returning per-chunk speech probabilities
+    /// and the updated recurrent VAD state without per-chunk state array copies.
+    public func processProbabilities(
+        _ samples: ArraySlice<Float>,
+        state: VadState
+    ) throws -> (probabilities: [Float], state: VadState) {
+        try processProbabilitiesBatch(samples, state: state)
+    }
+
     /// Process a streaming chunk and emit start/end events using Silero-style hysteresis.
     public func processStreamingChunk(
         _ audioChunk: [Float],

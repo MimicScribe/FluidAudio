@@ -51,9 +51,6 @@ public struct Nemotron3StateUpdater {
         let d = config.preEncoderDims
         let s = config.numSpeakers
         let up = config.upsampleFactor
-        let fifoCap = config.fifoLen
-        let scCap = config.spkcacheLen
-
         let scLen = state.spkcacheLength
         let fifoLen = state.fifoLength
         // Exclude both left and right context from valid encoded length so a short
@@ -63,6 +60,67 @@ public struct Nemotron3StateUpdater {
         let chunkLen = Self.coreEncFrames(
             chunkEncLength: chunkEncLength, lc: lc, rc: rc, config: config)
 
+        let hiStart = (scLen + fifoLen + lc) * up * s
+        let hiCount = chunkLen * up * s
+        return applyCoreUpdate(
+            state: &state,
+            coreEmbeddings: chunkEmbeddings[(lc * d)..<((lc + chunkLen) * d)],
+            coreHighResPredictions: Array(highResPredictions[hiStart..<(hiStart + hiCount)]),
+            predictions: predictions,
+            chunkLen: chunkLen,
+            lc: lc
+        )
+    }
+
+    /// Apply one streaming update from already-core-sliced `coreEmbeddings` (`chunkLen * d`)
+    /// and `coreHighResPredictions` (`chunkLen * upsampleFactor * numSpeakers`), while
+    /// keeping `predictions` indexed from row 0 (`0..<(scLen + fifoLen + lc + chunkLen)`).
+    func updateCore(
+        state: inout Nemotron3StreamingState,
+        coreEmbeddings: [Float],
+        chunkEncLength: Int,
+        predictions: [Float],
+        coreHighResPredictions: [Float],
+        lc: Int,
+        rc: Int
+    ) throws -> Nemotron3ChunkResult {
+        let d = config.preEncoderDims
+        let s = config.numSpeakers
+        let up = config.upsampleFactor
+        let chunkLen = Self.coreEncFrames(
+            chunkEncLength: chunkEncLength, lc: lc, rc: rc, config: config)
+        let hiCount = chunkLen * up * s
+        let probs =
+            coreHighResPredictions.count == hiCount
+            ? coreHighResPredictions
+            : Array(coreHighResPredictions[0..<hiCount])
+        return applyCoreUpdate(
+            state: &state,
+            coreEmbeddings: coreEmbeddings[0..<(chunkLen * d)],
+            coreHighResPredictions: probs,
+            predictions: predictions,
+            chunkLen: chunkLen,
+            lc: lc
+        )
+    }
+
+    private func applyCoreUpdate(
+        state: inout Nemotron3StreamingState,
+        coreEmbeddings: ArraySlice<Float>,
+        coreHighResPredictions: [Float],
+        predictions: [Float],
+        chunkLen: Int,
+        lc: Int
+    ) -> Nemotron3ChunkResult {
+        let d = config.preEncoderDims
+        let s = config.numSpeakers
+        let up = config.upsampleFactor
+        let fifoCap = config.fifoLen
+        let scCap = config.spkcacheLen
+
+        let scLen = state.spkcacheLength
+        let fifoLen = state.fifoLength
+
         // Region slices of the packed predictions (valid frames are left-packed).
         let spkcachePredsCur = Array(predictions[0..<(scLen * s)])
         let fifoPredsCur = Array(predictions[(scLen * s)..<((scLen + fifoLen) * s)])
@@ -71,10 +129,8 @@ public struct Nemotron3StateUpdater {
 
         // High-resolution output for this chunk's core region (NeMo
         // `_extract_async_high_resolution_chunk_preds`), taken before the state mutates.
-        let hiStart = (scLen + fifoLen + lc) * up * s
-        let hiCount = chunkLen * up * s
         let chunkResult = Nemotron3ChunkResult(
-            probabilities: Array(highResPredictions[hiStart..<(hiStart + hiCount)]),
+            probabilities: coreHighResPredictions,
             frameCount: chunkLen * up,
             numSpeakers: s
         )
@@ -94,7 +150,7 @@ public struct Nemotron3StateUpdater {
         var logicalEmbs = [Float]()
         logicalEmbs.reserveCapacity(combined * d)
         logicalEmbs.append(contentsOf: state.fifo[0..<(fifoLen * d)])
-        logicalEmbs.append(contentsOf: chunkEmbeddings[(lc * d)..<((lc + chunkLen) * d)])
+        logicalEmbs.append(contentsOf: coreEmbeddings)
         var logicalPreds = [Float]()
         logicalPreds.reserveCapacity(combined * s)
         logicalPreds.append(contentsOf: fifoPredsCur)

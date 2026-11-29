@@ -117,27 +117,32 @@ public final class Nemotron3Diarizer {
             }
             coreStart = coreEnd
 
+            let lcEnc = (chunk.leftOffset + sub / 2) / sub
+            let rcEnc = (chunk.rightOffset + sub - 1) / sub
+
             tStage = Date()
             let out =
                 config.splitGraph
-                ? try models.runSplit(
-                    chunk: chunk.features, chunkLength: chunk.length, state: state, config: config)
-                : try models.run(
-                    chunk: chunk.features, chunkLength: chunk.length, state: state, config: config)
+                ? try models.runSplitCore(
+                    chunk: chunk.features, chunkLength: chunk.length, state: state, config: config,
+                    lc: lcEnc, rc: rcEnc)
+                : try models.runCore(
+                    chunk: chunk.features, chunkLength: chunk.length, state: state, config: config,
+                    lc: lcEnc, rc: rcEnc)
             profile.inferenceSeconds += Date().timeIntervalSince(tStage)
             profile.inputPrepSeconds += out.inputPrepSeconds
             profile.predictSeconds += out.predictSeconds
             profile.readbackSeconds += out.readbackSeconds
 
             tStage = Date()
-            let result = try updater.update(
+            let result = try updater.updateCore(
                 state: &state,
-                chunkEmbeddings: out.chunkEmbeddings,
+                coreEmbeddings: out.chunkEmbeddings,
                 chunkEncLength: out.chunkLength,
                 predictions: out.predictions,
-                highResPredictions: out.highResPredictions,
-                lc: (chunk.leftOffset + sub / 2) / sub,
-                rc: (chunk.rightOffset + sub - 1) / sub
+                coreHighResPredictions: out.highResPredictions,
+                lc: lcEnc,
+                rc: rcEnc
             )
             profile.stateUpdateSeconds += Date().timeIntervalSince(tStage)
 
@@ -220,21 +225,23 @@ public final class Nemotron3Diarizer {
         leftOffsetMel: Int,
         rightOffsetMel: Int
     ) throws -> Nemotron3ChunkResult {
-        let out =
-            config.splitGraph
-            ? try models.runSplit(
-                chunk: chunkFeatures, chunkLength: chunkMelLength, state: state, config: config)
-            : try models.run(
-                chunk: chunkFeatures, chunkLength: chunkMelLength, state: state, config: config)
         let sub = config.subsamplingFactor
         let lcEnc = (leftOffsetMel + sub / 2) / sub  // round()
         let rcEnc = (rightOffsetMel + sub - 1) / sub  // ceil()
-        return try updater.update(
+        let out =
+            config.splitGraph
+            ? try models.runSplitCore(
+                chunk: chunkFeatures, chunkLength: chunkMelLength, state: state, config: config,
+                lc: lcEnc, rc: rcEnc)
+            : try models.runCore(
+                chunk: chunkFeatures, chunkLength: chunkMelLength, state: state, config: config,
+                lc: lcEnc, rc: rcEnc)
+        return try updater.updateCore(
             state: &state,
-            chunkEmbeddings: out.chunkEmbeddings,
+            coreEmbeddings: out.chunkEmbeddings,
             chunkEncLength: out.chunkLength,
             predictions: out.predictions,
-            highResPredictions: out.highResPredictions,
+            coreHighResPredictions: out.highResPredictions,
             lc: lcEnc,
             rc: rcEnc
         )
@@ -346,12 +353,14 @@ struct Nemotron3StreamingFrontend {
     private let preemph = AudioMelSpectrogram.defaultPreemph
 
     private var audio: [Float] = []
-    /// Absolute sample index of `audio[0]`.
+    private var audioHead = 0
+    /// Absolute sample index of `audio[audioHead]`.
     private var audioStart = 0
     private var samplesReceived = 0
 
     private var melCache: [Float] = []
-    /// Absolute mel-frame index of `melCache`'s first frame.
+    private var melCacheHead = 0
+    /// Absolute mel-frame index of `melCache[melCacheHead]`.
     private var melCacheStart = 0
     private(set) var melFramesComputed = 0
     private var nextCoreMel = 0
@@ -362,9 +371,11 @@ struct Nemotron3StreamingFrontend {
 
     mutating func reset() {
         audio.removeAll(keepingCapacity: true)
+        audioHead = 0
         audioStart = 0
         samplesReceived = 0
         melCache.removeAll(keepingCapacity: true)
+        melCacheHead = 0
         melCacheStart = 0
         melFramesComputed = 0
         nextCoreMel = 0
@@ -396,7 +407,7 @@ struct Nemotron3StreamingFrontend {
         let rightOffset = min(rcMel, total - endFeat)
         let frames = endFeat + rightOffset - (coreStart - leftOffset)
 
-        let lo = (coreStart - leftOffset - melCacheStart) * config.melFeatures
+        let lo = melCacheHead + (coreStart - leftOffset - melCacheStart) * config.melFeatures
         var features = Array(melCache[lo..<(lo + frames * config.melFeatures)])
         let capacity = config.chunkMelFrames * config.melFeatures
         if features.count < capacity {
@@ -406,8 +417,12 @@ struct Nemotron3StreamingFrontend {
         nextCoreMel = endFeat
         let drop = nextCoreMel - lcMel - melCacheStart
         if drop > 0 {
-            melCache.removeFirst(drop * config.melFeatures)
+            melCacheHead += drop * config.melFeatures
             melCacheStart += drop
+            if melCacheHead >= 32_768 && melCacheHead * 2 >= melCache.count {
+                melCache.removeFirst(melCacheHead)
+                melCacheHead = 0
+            }
         }
         return (features, frames, leftOffset, rightOffset)
     }
@@ -438,13 +453,14 @@ struct Nemotron3StreamingFrontend {
         let copyEnd = min(sliceEnd, received)
         if copyEnd > copyStart {
             let count = copyEnd - copyStart
-            let src = copyStart - audioStart
+            let src = audioHead + (copyStart - audioStart)
             slice.withUnsafeMutableBufferPointer { dst in
                 audio.withUnsafeBufferPointer { buf in
-                    let out = dst.baseAddress!.advanced(by: copyStart - sliceStart)
-                    let input = buf.baseAddress!.advanced(by: src)
+                    guard let dstBase = dst.baseAddress, let bufBase = buf.baseAddress else { return }
+                    let out = dstBase.advanced(by: copyStart - sliceStart)
+                    let input = bufBase.advanced(by: src)
                     var negPreemph = -preemph
-                    if src > 0 {
+                    if copyStart > 0 {
                         // y[n] = x[n] - preemph * x[n-1], seeded from the retained history sample.
                         vDSP_vsma(input - 1, 1, &negPreemph, input, 1, out, 1, vDSP_Length(count))
                     } else {
@@ -468,8 +484,12 @@ struct Nemotron3StreamingFrontend {
         // zero-padding), so the trim point can exceed what is buffered: clamp to `received`.
         let keepFrom = min(max(0, target * hop - half - 1), received)
         if keepFrom > audioStart {
-            audio.removeFirst(keepFrom - audioStart)
+            audioHead += keepFrom - audioStart
             audioStart = keepFrom
+            if audioHead >= 32_768 && audioHead * 2 >= audio.count {
+                audio.removeFirst(audioHead)
+                audioHead = 0
+            }
         }
     }
 }

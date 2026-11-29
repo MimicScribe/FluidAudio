@@ -24,6 +24,8 @@ public struct Nemotron3Models {
     private let packedArray: MLMultiArray?
     private let attnBiasArray: MLMultiArray?
     private let outputMaskArray: MLMultiArray?
+    private let monolithicInputs: MLDictionaryFeatureProvider
+    private let splitInputs: MLDictionaryFeatureProvider?
     private let memoryOptimizer: ANEMemoryOptimizer
 
     /// Preallocated output backings (contiguous, in the model's declared output type).
@@ -61,23 +63,40 @@ public struct Nemotron3Models {
         self.chunkLengthArray = try memoryOptimizer.createAlignedArray(shape: [1], dataType: .int32)
         self.spkcacheLengthArray = try memoryOptimizer.createAlignedArray(shape: [1], dataType: .int32)
         self.fifoLengthArray = try memoryOptimizer.createAlignedArray(shape: [1], dataType: .int32)
+        self.monolithicInputs = try MLDictionaryFeatureProvider(dictionary: [
+            "chunk": MLFeatureValue(multiArray: chunkArray),
+            "chunk_lengths": MLFeatureValue(multiArray: chunkLengthArray),
+            "spkcache": MLFeatureValue(multiArray: spkcacheArray),
+            "spkcache_lengths": MLFeatureValue(multiArray: spkcacheLengthArray),
+            "fifo": MLFeatureValue(multiArray: fifoArray),
+            "fifo_lengths": MLFeatureValue(multiArray: fifoLengthArray),
+        ])
         if config.splitGraph {
             let t = config.packedFrames
             // packed's innermost dim (512) is tile-aligned, so the aligned array is
             // contiguous. The mask inputs are NOT: the aligned helper pads innermost
             // dims to tile boundaries (output_mask [1,T,1] would get row stride 16,
             // scrambling linear writes) — use plain contiguous MLMultiArrays for them.
-            self.packedArray = try memoryOptimizer.createAlignedArray(
+            let packed = try memoryOptimizer.createAlignedArray(
                 shape: [1, NSNumber(value: t), NSNumber(value: config.preEncoderDims)],
                 dataType: .float32)
-            self.attnBiasArray = try MLMultiArray(
+            let attnBias = try MLMultiArray(
                 shape: [1, 1, 1, NSNumber(value: t)], dataType: .float32)
-            self.outputMaskArray = try MLMultiArray(
+            let outputMask = try MLMultiArray(
                 shape: [1, NSNumber(value: t), 1], dataType: .float32)
+            self.packedArray = packed
+            self.attnBiasArray = attnBias
+            self.outputMaskArray = outputMask
+            self.splitInputs = try MLDictionaryFeatureProvider(dictionary: [
+                "packed": MLFeatureValue(multiArray: packed),
+                "attn_bias": MLFeatureValue(multiArray: attnBias),
+                "output_mask": MLFeatureValue(multiArray: outputMask),
+            ])
         } else {
             self.packedArray = nil
             self.attnBiasArray = nil
             self.outputMaskArray = nil
+            self.splitInputs = nil
         }
 
         // Typed from the model's output description: some runtimes reject a backing whose
@@ -275,8 +294,70 @@ public struct Nemotron3Models {
         state: Nemotron3StreamingState,
         config: Nemotron3Config
     ) throws -> Output {
+        let exec = try executeSplit(
+            chunk: chunk, chunkLength: chunkLength, state: state, config: config)
+        let tReadback = Date()
+        return Output(
+            predictions: Self.floats(from: exec.predsArray),
+            highResPredictions: Self.floats(from: exec.hiresArray),
+            chunkEmbeddings: exec.chunkEmbs,
+            chunkLength: exec.encLen,
+            inputPrepSeconds: exec.inputPrepSeconds,
+            predictSeconds: exec.predictSeconds,
+            readbackSeconds: Date().timeIntervalSince(tReadback)
+        )
+    }
+
+    /// Run one streaming step through the split graph, reading back only the rows consumed
+    /// by `Nemotron3StateUpdater.updateCore`: valid `predictions` rows from 0 and core-only
+    /// `highResPredictions` and `chunkEmbeddings`.
+    func runSplitCore(
+        chunk: [Float],
+        chunkLength: Int,
+        state: Nemotron3StreamingState,
+        config: Nemotron3Config,
+        lc: Int,
+        rc: Int
+    ) throws -> Output {
+        let exec = try executeSplit(
+            chunk: chunk, chunkLength: chunkLength, state: state, config: config)
+        let tReadback = Date()
+        let coreLen = Nemotron3StateUpdater.coreEncFrames(
+            chunkEncLength: exec.encLen, lc: lc, rc: rc, config: config)
+        let predsRowEnd = state.spkcacheLength + state.fifoLength + lc + coreLen
+        let hiRowStart = (state.spkcacheLength + state.fifoLength + lc) * config.upsampleFactor
+        let hiRowEnd = hiRowStart + coreLen * config.upsampleFactor
+        let d = config.preEncoderDims
+        let coreEmbs =
+            coreLen > 0
+            ? Array(exec.chunkEmbs[(lc * d)..<((lc + coreLen) * d)])
+            : []
+        return Output(
+            predictions: Self.floats(from: exec.predsArray, rowRange: 0..<predsRowEnd),
+            highResPredictions: Self.floats(from: exec.hiresArray, rowRange: hiRowStart..<hiRowEnd),
+            chunkEmbeddings: coreEmbs,
+            chunkLength: exec.encLen,
+            inputPrepSeconds: exec.inputPrepSeconds,
+            predictSeconds: exec.predictSeconds,
+            readbackSeconds: Date().timeIntervalSince(tReadback)
+        )
+    }
+
+    private func executeSplit(
+        chunk: [Float],
+        chunkLength: Int,
+        state: Nemotron3StreamingState,
+        config: Nemotron3Config
+    ) throws -> (
+        predsArray: MLMultiArray,
+        hiresArray: MLMultiArray,
+        chunkEmbs: [Float],
+        encLen: Int,
+        inputPrepSeconds: Double,
+        predictSeconds: Double
+    ) {
         guard let packedArray, let attnBiasArray, let outputMaskArray,
-            let projection = preEncodeProjection
+            let splitInputs, let projection = preEncodeProjection
         else {
             throw Nemotron3Error.invalidState("runSplit called on a non-split configuration")
         }
@@ -311,7 +392,9 @@ public struct Nemotron3Models {
             (chunkEmbs, encLen),
         ] {
             buffer.withUnsafeBufferPointer { src in
-                packedPtr.advanced(by: pos * d).update(from: src.baseAddress!, count: n * d)
+                if n > 0, let srcBase = src.baseAddress {
+                    packedPtr.advanced(by: pos * d).update(from: srcBase, count: n * d)
+                }
             }
             pos += n
         }
@@ -324,30 +407,15 @@ public struct Nemotron3Models {
         biasPtr.advanced(by: pos).update(repeating: -30000.0, count: t - pos)
         maskPtr.update(repeating: 1, count: pos)
         maskPtr.advanced(by: pos).update(repeating: 0, count: t - pos)
-
-        let inputs = try MLDictionaryFeatureProvider(dictionary: [
-            "packed": MLFeatureValue(multiArray: packedArray),
-            "attn_bias": MLFeatureValue(multiArray: attnBiasArray),
-            "output_mask": MLFeatureValue(multiArray: outputMaskArray),
-        ])
         let inputPrepSeconds = Date().timeIntervalSince(tStage)
 
         tStage = Date()
-        let output = try predict(inputs)
+        let output = try predict(splitInputs)
         let predictSeconds = Date().timeIntervalSince(tStage)
-        tStage = Date()
 
         let predsArray = output.featureValue(for: "speaker_preds")?.multiArrayValue ?? predsBacking
         let hiresArray = output.featureValue(for: "speaker_preds_10ms")?.multiArrayValue ?? hiresBacking
-        return Output(
-            predictions: Self.floats(from: predsArray),
-            highResPredictions: Self.floats(from: hiresArray),
-            chunkEmbeddings: chunkEmbs,
-            chunkLength: encLen,
-            inputPrepSeconds: inputPrepSeconds,
-            predictSeconds: predictSeconds,
-            readbackSeconds: Date().timeIntervalSince(tStage)
-        )
+        return (predsArray, hiresArray, chunkEmbs, encLen, inputPrepSeconds, predictSeconds)
     }
 
     /// Predict with the preallocated output backings, dropping them for good if the
@@ -393,28 +461,86 @@ public struct Nemotron3Models {
         state: Nemotron3StreamingState,
         config: Nemotron3Config
     ) throws -> Output {
+        let exec = try executeMonolithic(chunk: chunk, chunkLength: chunkLength, state: state)
+        let tReadback = Date()
+        let preds = Self.floats(from: exec.predsArray)
+        let hires = Self.floats(from: exec.hiresArray)
+        let embs = Self.floats(from: exec.embsArray)
+        // Advisory only: on GPU-scheduled graphs its fp16 floor_div can be off by one for
+        // large offline chunks, so derive the valid length host-side instead.
+        let chunkEncLength = (chunkLength + config.subsamplingFactor - 1) / config.subsamplingFactor
+
+        return Output(
+            predictions: preds,
+            highResPredictions: hires,
+            chunkEmbeddings: embs,
+            chunkLength: chunkEncLength,
+            inputPrepSeconds: exec.inputPrepSeconds,
+            predictSeconds: exec.predictSeconds,
+            readbackSeconds: Date().timeIntervalSince(tReadback)
+        )
+    }
+
+    /// Run one streaming step, reading back only the rows consumed by
+    /// `Nemotron3StateUpdater.updateCore`: valid `predictions` rows from 0 and core-only
+    /// `highResPredictions` and `chunkEmbeddings`.
+    func runCore(
+        chunk: [Float],
+        chunkLength: Int,
+        state: Nemotron3StreamingState,
+        config: Nemotron3Config,
+        lc: Int,
+        rc: Int
+    ) throws -> Output {
+        let exec = try executeMonolithic(chunk: chunk, chunkLength: chunkLength, state: state)
+        let tReadback = Date()
+        // Advisory only: on GPU-scheduled graphs its fp16 floor_div can be off by one for
+        // large offline chunks, so derive the valid length host-side instead.
+        let chunkEncLength = (chunkLength + config.subsamplingFactor - 1) / config.subsamplingFactor
+        let coreLen = Nemotron3StateUpdater.coreEncFrames(
+            chunkEncLength: chunkEncLength, lc: lc, rc: rc, config: config)
+        let predsRowEnd = state.spkcacheLength + state.fifoLength + lc + coreLen
+        let hiRowStart = (state.spkcacheLength + state.fifoLength + lc) * config.upsampleFactor
+        let hiRowEnd = hiRowStart + coreLen * config.upsampleFactor
+
+        let preds = Self.floats(from: exec.predsArray, rowRange: 0..<predsRowEnd)
+        let hires = Self.floats(from: exec.hiresArray, rowRange: hiRowStart..<hiRowEnd)
+        let embs = Self.floats(from: exec.embsArray, rowRange: lc..<(lc + coreLen))
+
+        return Output(
+            predictions: preds,
+            highResPredictions: hires,
+            chunkEmbeddings: embs,
+            chunkLength: chunkEncLength,
+            inputPrepSeconds: exec.inputPrepSeconds,
+            predictSeconds: exec.predictSeconds,
+            readbackSeconds: Date().timeIntervalSince(tReadback)
+        )
+    }
+
+    private func executeMonolithic(
+        chunk: [Float],
+        chunkLength: Int,
+        state: Nemotron3StreamingState
+    ) throws -> (
+        predsArray: MLMultiArray,
+        hiresArray: MLMultiArray,
+        embsArray: MLMultiArray,
+        inputPrepSeconds: Double,
+        predictSeconds: Double
+    ) {
         var tStage = Date()
         memoryOptimizer.optimizedCopy(from: chunk, to: chunkArray, pad: true)
         memoryOptimizer.optimizedCopy(from: state.spkcache, to: spkcacheArray, pad: true)
         memoryOptimizer.optimizedCopy(from: state.fifo, to: fifoArray, pad: true)
-        chunkLengthArray[0] = NSNumber(value: Int32(chunkLength))
-        spkcacheLengthArray[0] = NSNumber(value: Int32(state.spkcacheLength))
-        fifoLengthArray[0] = NSNumber(value: Int32(state.fifoLength))
-
-        let inputs = try MLDictionaryFeatureProvider(dictionary: [
-            "chunk": MLFeatureValue(multiArray: chunkArray),
-            "chunk_lengths": MLFeatureValue(multiArray: chunkLengthArray),
-            "spkcache": MLFeatureValue(multiArray: spkcacheArray),
-            "spkcache_lengths": MLFeatureValue(multiArray: spkcacheLengthArray),
-            "fifo": MLFeatureValue(multiArray: fifoArray),
-            "fifo_lengths": MLFeatureValue(multiArray: fifoLengthArray),
-        ])
+        chunkLengthArray.dataPointer.assumingMemoryBound(to: Int32.self).pointee = Int32(chunkLength)
+        spkcacheLengthArray.dataPointer.assumingMemoryBound(to: Int32.self).pointee = Int32(state.spkcacheLength)
+        fifoLengthArray.dataPointer.assumingMemoryBound(to: Int32.self).pointee = Int32(state.fifoLength)
         let inputPrepSeconds = Date().timeIntervalSince(tStage)
 
         tStage = Date()
-        let output = try predict(inputs)
+        let output = try predict(monolithicInputs)
         let predictSeconds = Date().timeIntervalSince(tStage)
-        tStage = Date()
 
         // Outputs land in the preallocated backings; fall back to the provider's arrays
         // if the runtime declined a backing (e.g. shape/dtype mismatch on some OS).
@@ -425,41 +551,26 @@ public struct Nemotron3Models {
         guard let embsArray else {
             throw Nemotron3Error.inferenceFailed("Missing chunk_pre_encode_embs output")
         }
-        let preds = Self.floats(from: predsArray)
-        let hires = Self.floats(from: hiresArray)
-        let embs = Self.floats(from: embsArray)
-        // Advisory only: on GPU-scheduled graphs its fp16 floor_div can be off by one for
-        // large offline chunks, so derive the valid length host-side instead.
-        let chunkEncLength = (chunkLength + config.subsamplingFactor - 1) / config.subsamplingFactor
-
-        return Output(
-            predictions: preds,
-            highResPredictions: hires,
-            chunkEmbeddings: embs,
-            chunkLength: chunkEncLength,
-            inputPrepSeconds: inputPrepSeconds,
-            predictSeconds: predictSeconds,
-            readbackSeconds: Date().timeIntervalSince(tStage)
-        )
+        return (predsArray, hiresArray, embsArray, inputPrepSeconds, predictSeconds)
     }
 
     /// Direct-pointer MLMultiArray -> [Float] copy, honoring strides (reading a strided
     /// array through the contiguous fast path scrambles element order — FluidAudio #612).
     ///
-    /// The model's outputs are fp16 with padded rows (e.g. shape [1, T, 8] with row
-    /// stride 16), so this does one bulk fp16->fp32 conversion over the padded extent
-    /// followed by a single `vDSP_mmov` 2D compaction, instead of per-element NSNumber
-    /// reads or `shapedArrayValue` (~1.6 ms/chunk at fast32).
+    /// Uses a direct fp16->fp32 conversion into `result` when rows are contiguous
+    /// (`rowStride == cols`, zero scratch and zero `vDSP_mmov`), and falls back to bulk
+    /// fp16->fp32 conversion + `vDSP_mmov` 2D compaction for padded-row tensors.
     static func floats(from array: MLMultiArray) -> [Float] {
         let shape = array.shape.map(\.intValue)
         let strides = array.strides.map(\.intValue)
         let count = shape.reduce(1, *)
+        guard count > 0 else { return [] }
 
         // Collapse leading singleton dims to a rows x cols view with unit column stride.
         // All model outputs are [1, R, C]; also handle fully contiguous arrays as one row.
-        var rows = 1
-        var cols = count
-        var rowStride = count
+        let rows: Int
+        let cols: Int
+        let rowStride: Int
         if let last = strides.last, last == 1 {
             if shape.count >= 2, shape.dropLast(2).allSatisfy({ $0 == 1 }) {
                 rows = shape[shape.count - 2]
@@ -470,49 +581,100 @@ public struct Nemotron3Models {
                 cols = count
                 rowStride = count
             } else {
-                return floatsViaSubscript(array, count: count)
+                return floatsViaSubscript(array, offset: 0, count: count)
             }
         } else {
-            return floatsViaSubscript(array, count: count)
+            return floatsViaSubscript(array, offset: 0, count: count)
         }
 
-        let paddedCount = (rows - 1) * rowStride + cols
-        var result = [Float](repeating: 0, count: count)
+        return extractRows(from: array, cols: cols, rowStride: rowStride, rowStart: 0, rowCount: rows)
+    }
+
+    /// Read only `rowRange` (clamped to `0..<rows`) of a `[1..., rows, cols]` `MLMultiArray`.
+    static func floats(from array: MLMultiArray, rowRange: Range<Int>) -> [Float] {
+        let shape = array.shape.map(\.intValue)
+        let strides = array.strides.map(\.intValue)
+        guard shape.count >= 2, shape.dropLast(2).allSatisfy({ $0 == 1 }) else {
+            return floats(from: array)
+        }
+        let rows = shape[shape.count - 2]
+        let cols = shape[shape.count - 1]
+        let lo = max(0, min(rowRange.lowerBound, rows))
+        let hi = max(lo, min(rowRange.upperBound, rows))
+        let rowCount = hi - lo
+        guard rowCount > 0, cols > 0 else { return [] }
+
+        guard let last = strides.last, last == 1 else {
+            return floatsViaSubscript(array, offset: lo * cols, count: rowCount * cols)
+        }
+        let rowStride = strides[strides.count - 2]
+        return extractRows(from: array, cols: cols, rowStride: rowStride, rowStart: lo, rowCount: rowCount)
+    }
+
+    private static func extractRows(
+        from array: MLMultiArray,
+        cols: Int,
+        rowStride: Int,
+        rowStart: Int,
+        rowCount: Int
+    ) -> [Float] {
+        guard rowCount > 0, cols > 0 else { return [] }
+        let outCount = rowCount * cols
+        let startElem = rowStart * rowStride
+        let spanCount = (rowCount - 1) * rowStride + cols
+        var result = [Float](repeating: 0, count: outCount)
 
         switch array.dataType {
         case .float32:
-            let src = array.dataPointer.bindMemory(to: Float.self, capacity: paddedCount)
+            let src = array.dataPointer
+                .bindMemory(to: Float.self, capacity: startElem + spanCount)
+                .advanced(by: startElem)
             result.withUnsafeMutableBufferPointer { dst in
-                vDSP_mmov(
-                    src, dst.baseAddress!, vDSP_Length(cols), vDSP_Length(rows),
-                    vDSP_Length(rowStride), vDSP_Length(cols))
+                guard let dstBase = dst.baseAddress else { return }
+                if rowStride == cols {
+                    dstBase.update(from: src, count: outCount)
+                } else {
+                    vDSP_mmov(
+                        src, dstBase, vDSP_Length(cols), vDSP_Length(rowCount),
+                        vDSP_Length(rowStride), vDSP_Length(cols))
+                }
             }
         #if arch(arm64)
         case .float16:
-            let src = array.dataPointer.bindMemory(to: Float16.self, capacity: paddedCount)
-            var scratch = [Float](repeating: 0, count: paddedCount)
-            let srcBuffer = UnsafeBufferPointer(start: src, count: paddedCount)
-            scratch.withUnsafeMutableBufferPointer { dst in
-                vDSP.convertElements(of: srcBuffer, to: &dst)
-            }
-            scratch.withUnsafeBufferPointer { s in
+            let src = array.dataPointer
+                .bindMemory(to: Float16.self, capacity: startElem + spanCount)
+                .advanced(by: startElem)
+            if rowStride == cols {
+                let srcBuffer = UnsafeBufferPointer(start: src, count: outCount)
                 result.withUnsafeMutableBufferPointer { dst in
-                    vDSP_mmov(
-                        s.baseAddress!, dst.baseAddress!, vDSP_Length(cols), vDSP_Length(rows),
-                        vDSP_Length(rowStride), vDSP_Length(cols))
+                    vDSP.convertElements(of: srcBuffer, to: &dst)
+                }
+            } else {
+                var scratch = [Float](repeating: 0, count: spanCount)
+                let srcBuffer = UnsafeBufferPointer(start: src, count: spanCount)
+                scratch.withUnsafeMutableBufferPointer { dst in
+                    vDSP.convertElements(of: srcBuffer, to: &dst)
+                }
+                scratch.withUnsafeBufferPointer { s in
+                    result.withUnsafeMutableBufferPointer { dst in
+                        guard let sBase = s.baseAddress, let dstBase = dst.baseAddress else { return }
+                        vDSP_mmov(
+                            sBase, dstBase, vDSP_Length(cols), vDSP_Length(rowCount),
+                            vDSP_Length(rowStride), vDSP_Length(cols))
+                    }
                 }
             }
         #endif
         default:
-            return floatsViaSubscript(array, count: count)
+            return floatsViaSubscript(array, offset: rowStart * cols, count: outCount)
         }
         return result
     }
 
-    private static func floatsViaSubscript(_ array: MLMultiArray, count: Int) -> [Float] {
+    private static func floatsViaSubscript(_ array: MLMultiArray, offset: Int, count: Int) -> [Float] {
         var result = [Float](repeating: 0, count: count)
         for i in 0..<count {
-            result[i] = array[i].floatValue
+            result[i] = array[offset + i].floatValue
         }
         return result
     }
