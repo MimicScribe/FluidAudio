@@ -2,6 +2,7 @@ import Accelerate
 import CoreML
 import Foundation
 import OSLog
+import os
 
 /// Cached speaker embedding + the mask that generated it, for skip strategy comparisons.
 private struct CachedSpeakerEmbedding {
@@ -77,6 +78,8 @@ struct OfflineEmbeddingExtractor {
     private let weightFrameCount: Int
     private let modelBatchLimit: Int
     private let embeddingOutputName: String
+    private let embeddingOutputBacking: MLMultiArray?
+    private let embeddingBackingRejected = OSAllocatedUnfairLock<Bool>(initialState: false)
 
     init(
         fbankModel: MLModel,
@@ -161,11 +164,22 @@ struct OfflineEmbeddingExtractor {
 
         self.modelBatchLimit = max(1, min(config.embeddingBatchSize, 32))
 
-        guard embeddingDescription.outputDescriptionsByName["embedding"] != nil else {
+        let embeddingOutputs = embeddingDescription.outputDescriptionsByName
+        guard let embeddingOutputDescription = embeddingOutputs["embedding"] else {
             logger.error("Embedding model missing `embedding` multiarray output")
             preconditionFailure("Embedding model must expose `embedding` multiarray output")
         }
         self.embeddingOutputName = "embedding"
+        if embeddingOutputs.count == 1,
+            embeddingOutputDescription.type == .multiArray,
+            let embeddingConstraint = embeddingOutputDescription.multiArrayConstraint,
+            embeddingConstraint.dataType == .float32,
+            let staticShape = OfflineEmbeddingExtractor.staticOutputShape(from: embeddingConstraint)
+        {
+            self.embeddingOutputBacking = try? MLMultiArray(shape: staticShape, dataType: .float32)
+        } else {
+            self.embeddingOutputBacking = nil
+        }
 
         let audioShapeString = fbankInputShape.map { "\($0.intValue)" }.joined(separator: "×")
         let weightShapeString = weightInputShape.map { "\($0.intValue)" }.joined(separator: "×")
@@ -337,8 +351,9 @@ struct OfflineEmbeddingExtractor {
         var emptyMaskCount = 0
         var accumulatedMaskFrames: Double = 0
         let chunkSize = config.samplesPerWindow
-        var chunkBuffer = [Float](repeating: 0, count: chunkSize)
         let totalSamples = audioSource.sampleCount
+        var rowMajorScratch: [Float] = []
+        var transposedScratch: [Float] = []
         var batchAudioInputs: [MLMultiArray] = []
         var batchInfos: [OfflineChunkBatchInfo] = []
         batchAudioInputs.reserveCapacity(fbankBatchLimit)
@@ -420,7 +435,7 @@ struct OfflineEmbeddingExtractor {
         func flushPending() async throws {
             guard !pendingEmbeddings.isEmpty else { return }
             let pldaStart = clock.now
-            let rhoBatch = try await pldaTransform.transform(pendingEmbeddings)
+            let rhoBatch = try await pldaTransform.transform(pendingEmbeddings, warmup: false)
             pldaDuration += pldaStart.duration(to: clock.now)
             pldaOutputCount += rhoBatch.count
             pldaBatchCallCount += 1
@@ -480,71 +495,71 @@ struct OfflineEmbeddingExtractor {
             let totalWeightCount = frameCount * speakerCount
             guard totalWeightCount > 0 else { return }
 
-            let rowMajorShape: [NSNumber] = [
-                NSNumber(value: frameCount),
-                NSNumber(value: speakerCount),
-            ]
-            let rowMajorKey = "offline_embedding_row_major_\(frameCount)_\(speakerCount)"
-            let rowMajorBuffer = try memoryOptimizer.getPooledBuffer(
-                key: rowMajorKey,
-                shape: rowMajorShape,
-                dataType: .float32
-            )
-            let rowMajorPointer = rowMajorBuffer.dataPointer.assumingMemoryBound(to: Float.self)
-            vDSP_vclr(rowMajorPointer, 1, vDSP_Length(totalWeightCount))
-
-            chunkSpeakerWeights.enumerated().forEach { frameIndex, weights in
-                let destination = rowMajorPointer.advanced(by: frameIndex * speakerCount)
-                weights.withUnsafeBufferPointer { rowPointer in
-                    guard let rowPtrBase = rowPointer.baseAddress else { return }
-                    destination.update(from: rowPtrBase, count: speakerCount)
-                }
+            if rowMajorScratch.count < totalWeightCount {
+                rowMajorScratch = [Float](repeating: 0, count: totalWeightCount)
+            }
+            if transposedScratch.count < totalWeightCount {
+                transposedScratch = [Float](repeating: 0, count: totalWeightCount)
             }
 
-            let transposedShape: [NSNumber] = [
-                NSNumber(value: speakerCount),
-                NSNumber(value: frameCount),
-            ]
-            let transposedKey = "offline_embedding_transposed_\(speakerCount)_\(frameCount)"
-            let transposedBuffer = try memoryOptimizer.getPooledBuffer(
-                key: transposedKey,
-                shape: transposedShape,
-                dataType: .float32
-            )
-            let transposedPointer = transposedBuffer.dataPointer.assumingMemoryBound(to: Float.self)
-            // 2026-08-20 MimicScribe fork divergence — the THIRD #523 revert.
-            // Upstream's (speakerCount, frameCount) is the correct transpose of a
-            // frame-major [frameCount x speakerCount] buffer and yields true
-            // per-slot masks. The pre-#523 argument order below does NOT: for
-            // F=589, S=3 it makes slot k read three ~1.1 s time bands of the
-            // window with all slots' weights interleaved — a speaker-agnostic
-            // time-slice embedding. MimicScribe's SAS clusterer (chunk AHC +
-            // VBx on these vectors) was tuned on that accident, and measured
-            // against it the correct masks are LESS separable for our use:
-            // within-speaker cohesion drops on every corpus file (mass-matched
-            // sbrmv spk01 0.813 -> 0.664) and the ship gate loses 4-5 real
-            // speakers in every arm (AHC cut, slot floor, VBx grid, hybrid).
-            // Kept deliberately, as intentional time-band embedding, until a
-            // replacement extraction is measured. See mimicscribe
-            // docs/LOAD_BEARING.md (FluidAudio bump, 2026-08-20).
-            vDSP_mtrans(
-                rowMajorPointer,
-                1,
-                transposedPointer,
-                1,
-                vDSP_Length(frameCount),
-                vDSP_Length(speakerCount)
-            )
+            rowMajorScratch.withUnsafeMutableBufferPointer { rowMajorBuffer in
+                transposedScratch.withUnsafeMutableBufferPointer { transposedBuffer in
+                    guard
+                        let rowMajorPointer = rowMajorBuffer.baseAddress,
+                        let transposedPointer = transposedBuffer.baseAddress
+                    else { return }
+
+                    vDSP_vclr(rowMajorPointer, 1, vDSP_Length(totalWeightCount))
+
+                    for (frameIndex, weights) in chunkSpeakerWeights.enumerated() {
+                        let destination = rowMajorPointer.advanced(by: frameIndex * speakerCount)
+                        let copyCount = min(weights.count, speakerCount)
+                        weights.withUnsafeBufferPointer { rowPointer in
+                            guard let rowPtrBase = rowPointer.baseAddress, copyCount > 0 else { return }
+                            destination.update(from: rowPtrBase, count: copyCount)
+                        }
+                    }
+
+                    // 2026-08-20 MimicScribe fork divergence — the THIRD #523 revert.
+                    // Upstream's (speakerCount, frameCount) is the correct transpose of a
+                    // frame-major [frameCount x speakerCount] buffer and yields true
+                    // per-slot masks. The pre-#523 argument order below does NOT: for
+                    // F=589, S=3 it makes slot k read three ~1.1 s time bands of the
+                    // window with all slots' weights interleaved — a speaker-agnostic
+                    // time-slice embedding. MimicScribe's SAS clusterer (chunk AHC +
+                    // VBx on these vectors) was tuned on that accident, and measured
+                    // against it the correct masks are LESS separable for our use:
+                    // within-speaker cohesion drops on every corpus file (mass-matched
+                    // sbrmv spk01 0.813 -> 0.664) and the ship gate loses 4-5 real
+                    // speakers in every arm (AHC cut, slot floor, VBx grid, hybrid).
+                    // Kept deliberately, as intentional time-band embedding, until a
+                    // replacement extraction is measured. See mimicscribe
+                    // docs/LOAD_BEARING.md (FluidAudio bump, 2026-08-20).
+                    vDSP_mtrans(
+                        rowMajorPointer,
+                        1,
+                        transposedPointer,
+                        1,
+                        vDSP_Length(frameCount),
+                        vDSP_Length(speakerCount)
+                    )
+                }
+            }
 
             for speakerIndex in 0..<speakerCount {
                 evaluatedMaskCount += 1
                 let maskStart = clock.now
 
                 let columnOffset = speakerIndex * frameCount
-                baseMask.withUnsafeMutableBufferPointer { pointer in
-                    guard let destBase = pointer.baseAddress else { return }
-                    let columnPointer = transposedPointer.advanced(by: columnOffset)
-                    destBase.update(from: columnPointer, count: frameCount)
+                transposedScratch.withUnsafeBufferPointer { transposedBuffer in
+                    baseMask.withUnsafeMutableBufferPointer { pointer in
+                        guard
+                            let transposedBase = transposedBuffer.baseAddress,
+                            let destBase = pointer.baseAddress
+                        else { return }
+                        let columnPointer = transposedBase.advanced(by: columnOffset)
+                        destBase.update(from: columnPointer, count: frameCount)
+                    }
                 }
 
                 let baseSum = VDSPOperations.sum(baseMask)
@@ -668,17 +683,22 @@ struct OfflineEmbeddingExtractor {
             guard !batchAudioInputs.isEmpty else { return }
 
             let fbankStart = clock.now
-            let fbankOutputs = try runFbankBatch(audioArrays: batchAudioInputs)
+            var fbankOutputs: [MLMultiArray?] = try runFbankBatch(audioArrays: batchAudioInputs).map(Optional.some)
             fbankDuration += fbankStart.duration(to: clock.now)
             fbankBatchCallCount += 1
+            batchAudioInputs.removeAll(keepingCapacity: true)
             guard fbankOutputs.count == batchInfos.count else {
+                batchInfos.removeAll(keepingCapacity: true)
                 throw OfflineDiarizationError.processingFailed(
                     "FBANK batch produced mismatched output count (\(fbankOutputs.count) vs \(batchInfos.count))"
                 )
             }
 
             for index in 0..<batchInfos.count {
-                try await processChunk(info: batchInfos[index], fbankFeatures: fbankOutputs[index])
+                if let fbankFeatures = fbankOutputs[index] {
+                    try await processChunk(info: batchInfos[index], fbankFeatures: fbankFeatures)
+                }
+                fbankOutputs[index] = nil
                 if let captureCarryAfterChunk, batchInfos[index].chunkIndex == captureCarryAfterChunk {
                     let phase = batchPhase + index + 1
                     carryOut =
@@ -702,7 +722,6 @@ struct OfflineEmbeddingExtractor {
             }
             batchPhase = 0
 
-            batchAudioInputs.removeAll(keepingCapacity: true)
             batchInfos.removeAll(keepingCapacity: true)
         }
 
@@ -731,27 +750,24 @@ struct OfflineEmbeddingExtractor {
                 continue
             }
 
-            chunkBuffer.withUnsafeMutableBufferPointer { pointer in
-                vDSP_vclr(pointer.baseAddress!, 1, vDSP_Length(pointer.count))
-            }
-            try chunkBuffer.withUnsafeMutableBufferPointer { pointer in
-                guard let baseAddress = pointer.baseAddress else { return }
-                try audioSource.copySamples(
-                    into: baseAddress,
-                    offset: clampedStartSample,
-                    count: chunkSize
-                )
-            }
-
             let chunkLength = endSample - clampedStartSample
-            let fbankInput = try chunkBuffer.withUnsafeBufferPointer { pointer -> MLMultiArray in
-                guard let baseAddress = pointer.baseAddress else {
-                    throw OfflineDiarizationError.processingFailed("Failed to access chunk buffer")
-                }
-                return try prepareFbankInput(
-                    chunkPointer: baseAddress,
-                    length: chunkLength
+            let fbankInput = try memoryOptimizer.getPooledBuffer(
+                key: "offline_fbank_input_\(batchAudioInputs.count)",
+                shape: fbankInputShape,
+                dataType: .float32
+            )
+            let fbankPointer = fbankInput.dataPointer.assumingMemoryBound(to: Float.self)
+            let copyCount = min(chunkLength, audioSampleCount, fbankInput.count)
+            if copyCount > 0 {
+                try audioSource.copySamples(
+                    into: fbankPointer,
+                    offset: clampedStartSample,
+                    count: copyCount
                 )
+            }
+            let remaining = fbankInput.count - copyCount
+            if remaining > 0 {
+                vDSP_vclr(fbankPointer.advanced(by: copyCount), 1, vDSP_Length(remaining))
             }
 
             fbankWindowCount += 1
@@ -838,12 +854,6 @@ struct OfflineEmbeddingExtractor {
             }
 
             let options = MLPredictionOptions()
-            if #available(macOS 14.0, iOS 17.0, *) {
-                for array in audioArrays {
-                    array.prefetchToNeuralEngine()
-                }
-            }
-
             let batchProvider = MLArrayBatchProvider(array: providers)
             let outputBatch = try fbankModel.predictions(from: batchProvider, options: options)
             guard outputBatch.count == audioArrays.count else {
@@ -880,17 +890,17 @@ struct OfflineEmbeddingExtractor {
 
     private func prepareFbankInput(
         chunkPointer: UnsafePointer<Float>,
-        length: Int
+        length: Int,
+        slotIndex: Int = 0
     ) throws -> MLMultiArray {
-        let array = try memoryOptimizer.createAlignedArray(
+        let array = try memoryOptimizer.getPooledBuffer(
+            key: "offline_fbank_input_\(slotIndex)",
             shape: fbankInputShape,
             dataType: .float32
         )
 
         let pointer = array.dataPointer.assumingMemoryBound(to: Float.self)
-        vDSP_vclr(pointer, 1, vDSP_Length(array.count))
-
-        let copyCount = min(length, audioSampleCount, array.count)
+        let copyCount = max(0, min(length, audioSampleCount, array.count))
         if copyCount > 0 {
             vDSP_mmov(
                 chunkPointer,
@@ -900,6 +910,10 @@ struct OfflineEmbeddingExtractor {
                 vDSP_Length(copyCount),
                 1
             )
+        }
+        let remaining = array.count - copyCount
+        if remaining > 0 {
+            vDSP_vclr(pointer.advanced(by: copyCount), 1, vDSP_Length(remaining))
         }
 
         return array
@@ -918,19 +932,19 @@ struct OfflineEmbeddingExtractor {
     private func prepareWeightsInput(
         weights: [Float]
     ) throws -> MLMultiArray {
-        let array = try memoryOptimizer.createAlignedArray(
+        let array = try memoryOptimizer.getPooledBuffer(
+            key: "offline_embedding_weights",
             shape: weightInputShape,
             dataType: .float32
         )
 
         let pointer = array.dataPointer.assumingMemoryBound(to: Float.self)
-        vDSP_vclr(pointer, 1, vDSP_Length(array.count))
-
-        let copyCount = min(weights.count, weightFrameCount, array.count)
+        let copyCount = max(0, min(weights.count, weightFrameCount, array.count))
         if copyCount > 0 {
             weights.withUnsafeBufferPointer { buffer in
+                guard let sourceBase = buffer.baseAddress else { return }
                 vDSP_mmov(
-                    buffer.baseAddress!,
+                    sourceBase,
                     pointer,
                     vDSP_Length(copyCount),
                     1,
@@ -938,6 +952,10 @@ struct OfflineEmbeddingExtractor {
                     1
                 )
             }
+        }
+        let remaining = array.count - copyCount
+        if remaining > 0 {
+            vDSP_vclr(pointer.advanced(by: copyCount), 1, vDSP_Length(remaining))
         }
 
         return array
@@ -955,18 +973,68 @@ struct OfflineEmbeddingExtractor {
                 ]
             )
             let options = MLPredictionOptions()
-            if #available(macOS 14.0, iOS 17.0, *) {
-                fbankFeatures.prefetchToNeuralEngine()
-                weightsArray.prefetchToNeuralEngine()
+            var usedOutputBacking = false
+            if let backing = embeddingOutputBacking, !embeddingBackingRejected.withLock({ $0 }) {
+                options.outputBackings = [embeddingOutputName: backing]
+                usedOutputBacking = true
             }
 
-            let output = try embeddingModel.prediction(from: provider, options: options)
-            guard let embeddingArray = output.featureValue(for: embeddingOutputName)?.multiArrayValue else {
-                throw OfflineDiarizationError.processingFailed("Embedding model missing \(embeddingOutputName) output")
+            let embeddingArray: MLMultiArray
+            do {
+                let output = try embeddingModel.prediction(from: provider, options: options)
+                guard let array = output.featureValue(for: embeddingOutputName)?.multiArrayValue else {
+                    throw OfflineDiarizationError.processingFailed("Embedding model missing \(embeddingOutputName) output")
+                }
+                embeddingArray = array
+            } catch {
+                guard usedOutputBacking else { throw error }
+                embeddingBackingRejected.withLock { $0 = true }
+                logger.debug(
+                    "Embedding outputBackings rejected; retrying without outputBackings: \(error.localizedDescription)"
+                )
+                let retryOptions = MLPredictionOptions()
+                let output = try embeddingModel.prediction(from: provider, options: retryOptions)
+                guard let array = output.featureValue(for: embeddingOutputName)?.multiArrayValue else {
+                    throw OfflineDiarizationError.processingFailed("Embedding model missing \(embeddingOutputName) output")
+                }
+                embeddingArray = array
             }
 
             let pointer = embeddingArray.dataPointer.assumingMemoryBound(to: Float.self)
             return Array(UnsafeBufferPointer(start: pointer, count: embeddingArray.count))
+        }
+    }
+
+    private static func staticOutputShape(
+        from constraint: MLMultiArrayConstraint
+    ) -> [NSNumber]? {
+        switch constraint.shapeConstraint.type {
+        case .unspecified:
+            let shape = constraint.shape
+            guard !shape.isEmpty, shape.allSatisfy({ $0.intValue > 0 }) else { return nil }
+            return shape
+        case .enumerated:
+            let shapes = constraint.shapeConstraint.enumeratedShapes
+            guard
+                shapes.count == 1,
+                let shape = shapes.first,
+                !shape.isEmpty,
+                shape.allSatisfy({ $0.intValue > 0 })
+            else { return nil }
+            return shape
+        case .range:
+            let ranges = constraint.shapeConstraint.sizeRangeForDimension
+            guard !ranges.isEmpty else { return nil }
+            var shape: [NSNumber] = []
+            shape.reserveCapacity(ranges.count)
+            for rangeValue in ranges {
+                let range = rangeValue.rangeValue
+                guard range.location > 0, range.length == 1 else { return nil }
+                shape.append(NSNumber(value: range.location))
+            }
+            return shape
+        @unknown default:
+            return nil
         }
     }
 

@@ -117,7 +117,7 @@ public struct VBxClustering {
         let elboHistory: [Double]
 
         do {
-            let result = try runVBx(
+            let result = try Self.runVBx(
                 features: featureBuffer,
                 frameCount: frameCount,
                 dimension: dimension,
@@ -164,7 +164,7 @@ public struct VBxClustering {
         return output
     }
 
-    private func runVBx(
+    static func runVBx(
         features: [Double],
         frameCount: Int,
         dimension: Int,
@@ -287,9 +287,10 @@ public struct VBxClustering {
         var temp = [Double](repeating: 0, count: speakerCount * dimension)
         var phiTerms = [Double](repeating: 0, count: speakerCount)
         var gammaSum = [Double](repeating: 0, count: speakerCount)
-        var logP = [Double](repeating: 0, count: frameCount * speakerCount)
         var phiScratch = [Double](repeating: 0, count: dimension)
         var phiOffset = [Double](repeating: 0, count: speakerCount)
+        var logPi = [Double](repeating: 0, count: speakerCount)
+        var frameLogLikelihoods = [Double](repeating: 0, count: frameCount)
         var logInv = [Double](repeating: 0, count: speakerCount * dimension)
         var elbos = [Double](repeating: 0, count: max(maxIterations, 1))
         let alphaCount = alpha.count
@@ -301,28 +302,30 @@ public struct VBxClustering {
         for iteration in 0..<maxIterations {
             iterations = iteration + 1
 
-            gamma.withUnsafeBufferPointer { gammaPtr in
-                onesFrame.withUnsafeBufferPointer { onesPtr in
-                    gammaSum.withUnsafeMutableBufferPointer { sumPtr in
-                        guard
-                            let gammaBase = gammaPtr.baseAddress,
-                            let onesBase = onesPtr.baseAddress,
-                            let sumBase = sumPtr.baseAddress
-                        else { return }
-                        cblas_dgemv(
-                            CblasRowMajor,
-                            CblasTrans,
-                            frameCountBlas,
-                            speakerCountBlas,
-                            1.0,
-                            gammaBase,
-                            speakerCountBlas,
-                            onesBase,
-                            1,
-                            0.0,
-                            sumBase,
-                            1
-                        )
+            if iteration == 0 {
+                gamma.withUnsafeBufferPointer { gammaPtr in
+                    onesFrame.withUnsafeBufferPointer { onesPtr in
+                        gammaSum.withUnsafeMutableBufferPointer { sumPtr in
+                            guard
+                                let gammaBase = gammaPtr.baseAddress,
+                                let onesBase = onesPtr.baseAddress,
+                                let sumBase = sumPtr.baseAddress
+                            else { return }
+                            cblas_dgemv(
+                                CblasRowMajor,
+                                CblasTrans,
+                                frameCountBlas,
+                                speakerCountBlas,
+                                1.0,
+                                gammaBase,
+                                speakerCountBlas,
+                                onesBase,
+                                1,
+                                0.0,
+                                sumBase,
+                                1
+                            )
+                        }
                     }
                 }
             }
@@ -339,6 +342,11 @@ public struct VBxClustering {
             gamma.withUnsafeBufferPointer { gammaPtr in
                 rho.withUnsafeBufferPointer { rhoPtr in
                     temp.withUnsafeMutableBufferPointer { tempPtr in
+                        guard
+                            let gammaBase = gammaPtr.baseAddress,
+                            let rhoBase = rhoPtr.baseAddress,
+                            let tempBase = tempPtr.baseAddress
+                        else { return }
                         cblas_dgemm(
                             CblasRowMajor,
                             CblasTrans,
@@ -347,12 +355,12 @@ public struct VBxClustering {
                             dimensionBlas,
                             frameCountBlas,
                             1.0,
-                            gammaPtr.baseAddress!,
+                            gammaBase,
                             speakerCountBlas,
-                            rhoPtr.baseAddress!,
+                            rhoBase,
                             dimensionBlas,
                             0.0,
-                            tempPtr.baseAddress!,
+                            tempBase,
                             dimensionBlas
                         )
                     }
@@ -437,7 +445,12 @@ public struct VBxClustering {
 
             rho.withUnsafeBufferPointer { rhoPtr in
                 alpha.withUnsafeBufferPointer { alphaPtr in
-                    logP.withUnsafeMutableBufferPointer { logPtr in
+                    gamma.withUnsafeMutableBufferPointer { gammaPtr in
+                        guard
+                            let rhoBase = rhoPtr.baseAddress,
+                            let alphaBase = alphaPtr.baseAddress,
+                            let gammaBase = gammaPtr.baseAddress
+                        else { return }
                         cblas_dgemm(
                             CblasRowMajor,
                             CblasNoTrans,
@@ -446,12 +459,12 @@ public struct VBxClustering {
                             speakerCountBlas,
                             dimensionBlas,
                             1.0,
-                            rhoPtr.baseAddress!,
+                            rhoBase,
                             dimensionBlas,
-                            alphaPtr.baseAddress!,
+                            alphaBase,
                             dimensionBlas,
                             0.0,
-                            logPtr.baseAddress!,
+                            gammaBase,
                             speakerCountBlas
                         )
                     }
@@ -476,25 +489,6 @@ public struct VBxClustering {
                 }
             }
 
-            phiOffset.withUnsafeBufferPointer { offsetPtr in
-                logP.withUnsafeMutableBufferPointer { logPtr in
-                    guard
-                        let offsetBase = offsetPtr.baseAddress,
-                        let logBase = logPtr.baseAddress
-                    else { return }
-                    for t in 0..<frameCount {
-                        let row = logBase.advanced(by: t * speakerCount)
-                        vDSP_vaddD(row, 1, offsetBase, 1, row, 1, speakerLength)
-                        var g = G[t]
-                        vDSP_vsaddD(row, 1, &g, row, 1, speakerLength)
-                        var faScale = Fa
-                        vDSP_vsmulD(row, 1, &faScale, row, 1, speakerLength)
-                    }
-                }
-            }
-
-            var logLikelihood = 0.0
-            var logPi = [Double](repeating: 0, count: speakerCount)
             pi.withUnsafeBufferPointer { piPtr in
                 logPi.withUnsafeMutableBufferPointer { logPtr in
                     guard
@@ -515,59 +509,56 @@ public struct VBxClustering {
                 }
             }
 
-            rowBuffer.withUnsafeMutableBufferPointer { bufferPtr in
-                gamma.withUnsafeMutableBufferPointer { gammaPtr in
-                    logP.withUnsafeBufferPointer { logPtr in
+            gamma.withUnsafeMutableBufferPointer { gammaPtr in
+                phiOffset.withUnsafeBufferPointer { offsetPtr in
+                    G.withUnsafeBufferPointer { gPtr in
                         logPi.withUnsafeBufferPointer { logPiPtr in
-                            guard
-                                let scratch = bufferPtr.baseAddress,
-                                let gammaBase = gammaPtr.baseAddress,
-                                let logBase = logPtr.baseAddress,
-                                let logPiBase = logPiPtr.baseAddress
-                            else { return }
-                            for t in 0..<frameCount {
-                                let rowOffset = t * speakerCount
-                                let gammaRow = gammaBase.advanced(by: rowOffset)
-                                vDSP_mmovD(
-                                    logBase.advanced(by: rowOffset),
-                                    scratch,
-                                    speakerLength,
-                                    1,
-                                    speakerLength,
-                                    1
+                            frameLogLikelihoods.withUnsafeMutableBufferPointer { llPtr in
+                                guard
+                                    let gammaBase = gammaPtr.baseAddress,
+                                    let offsetBase = offsetPtr.baseAddress,
+                                    let gBase = gPtr.baseAddress,
+                                    let logPiBase = logPiPtr.baseAddress,
+                                    let llBase = llPtr.baseAddress
+                                else { return }
+
+                                let buffers = VBxRowUpdateBuffers(
+                                    gammaBase: gammaBase,
+                                    offsetBase: offsetBase,
+                                    gBase: gBase,
+                                    logPiBase: logPiBase,
+                                    llBase: llBase
                                 )
-                                vDSP_vaddD(
-                                    scratch,
-                                    1,
-                                    logPiBase,
-                                    1,
-                                    scratch,
-                                    1,
-                                    speakerLength
-                                )
-                                var rowMax = -Double.greatestFiniteMagnitude
-                                vDSP_maxvD(scratch, 1, &rowMax, speakerLength)
-                                var shift = -rowMax
-                                vDSP_vsaddD(scratch, 1, &shift, scratch, 1, speakerLength)
-                                var count = Int32(speakerCount)
-                                vvexp(scratch, scratch, &count)
-                                var sumExp = 0.0
-                                vDSP_sveD(scratch, 1, &sumExp, speakerLength)
-                                if sumExp <= 0.0 || !sumExp.isFinite {
-                                    var uniform = 1.0 / Double(speakerCount)
-                                    vDSP_vfillD(&uniform, gammaRow, 1, speakerLength)
-                                    logLikelihood += rowMax
-                                } else {
-                                    var invSum = 1.0 / sumExp
-                                    vDSP_vsmulD(
-                                        scratch,
+
+                                if frameCount * speakerCount >= 16_384 && frameCount >= 64 {
+                                    let workerCount = max(
                                         1,
-                                        &invSum,
-                                        gammaRow,
-                                        1,
-                                        speakerLength
+                                        min(ProcessInfo.processInfo.activeProcessorCount, frameCount / 16)
                                     )
-                                    logLikelihood += rowMax + log(sumExp)
+                                    let rowsPerBlock = (frameCount + workerCount - 1) / workerCount
+                                    let blockCount = (frameCount + rowsPerBlock - 1) / rowsPerBlock
+                                    DispatchQueue.concurrentPerform(iterations: blockCount) { blockIndex in
+                                        let startFrame = blockIndex * rowsPerBlock
+                                        let endFrame = min(startFrame + rowsPerBlock, frameCount)
+                                        guard startFrame < endFrame else { return }
+                                        Self.processRowRange(
+                                            startFrame: startFrame,
+                                            endFrame: endFrame,
+                                            buffers: buffers,
+                                            speakerCount: speakerCount,
+                                            speakerLength: speakerLength,
+                                            fa: Fa
+                                        )
+                                    }
+                                } else {
+                                    Self.processRowRange(
+                                        startFrame: 0,
+                                        endFrame: frameCount,
+                                        buffers: buffers,
+                                        speakerCount: speakerCount,
+                                        speakerLength: speakerLength,
+                                        fa: Fa
+                                    )
                                 }
                             }
                         }
@@ -575,13 +566,18 @@ public struct VBxClustering {
                 }
             }
 
+            var logLikelihood = 0.0
+            for t in 0..<frameCount {
+                logLikelihood += frameLogLikelihoods[t]
+            }
+
             gamma.withUnsafeBufferPointer { gammaPtr in
                 onesFrame.withUnsafeBufferPointer { onesPtr in
-                    pi.withUnsafeMutableBufferPointer { piPtr in
+                    gammaSum.withUnsafeMutableBufferPointer { sumPtr in
                         guard
                             let gammaBase = gammaPtr.baseAddress,
                             let onesBase = onesPtr.baseAddress,
-                            let piBase = piPtr.baseAddress
+                            let sumBase = sumPtr.baseAddress
                         else { return }
                         cblas_dgemv(
                             CblasRowMajor,
@@ -594,10 +590,20 @@ public struct VBxClustering {
                             onesBase,
                             1,
                             0.0,
-                            piBase,
+                            sumBase,
                             1
                         )
                     }
+                }
+            }
+
+            gammaSum.withUnsafeBufferPointer { sumPtr in
+                pi.withUnsafeMutableBufferPointer { piPtr in
+                    guard
+                        let sumBase = sumPtr.baseAddress,
+                        let piBase = piPtr.baseAddress
+                    else { return }
+                    piBase.update(from: sumBase, count: speakerCount)
                 }
             }
 
@@ -661,6 +667,52 @@ public struct VBxClustering {
         }
 
         return (gamma, pi, Array(elbos.prefix(iterations)))
+    }
+
+    private struct VBxRowUpdateBuffers: @unchecked Sendable {
+        let gammaBase: UnsafeMutablePointer<Double>
+        let offsetBase: UnsafePointer<Double>
+        let gBase: UnsafePointer<Double>
+        let logPiBase: UnsafePointer<Double>
+        let llBase: UnsafeMutablePointer<Double>
+    }
+
+    private static func processRowRange(
+        startFrame: Int,
+        endFrame: Int,
+        buffers: VBxRowUpdateBuffers,
+        speakerCount: Int,
+        speakerLength: vDSP_Length,
+        fa: Double
+    ) {
+        var count = Int32(speakerCount)
+        var faScale = fa
+        let uniformValue = 1.0 / Double(speakerCount)
+        for t in startFrame..<endFrame {
+            let row = buffers.gammaBase.advanced(by: t * speakerCount)
+            vDSP_vaddD(row, 1, buffers.offsetBase, 1, row, 1, speakerLength)
+            var g = buffers.gBase[t]
+            vDSP_vsaddD(row, 1, &g, row, 1, speakerLength)
+            vDSP_vsmulD(row, 1, &faScale, row, 1, speakerLength)
+            vDSP_vaddD(row, 1, buffers.logPiBase, 1, row, 1, speakerLength)
+
+            var rowMax = -Double.greatestFiniteMagnitude
+            vDSP_maxvD(row, 1, &rowMax, speakerLength)
+            var shift = -rowMax
+            vDSP_vsaddD(row, 1, &shift, row, 1, speakerLength)
+            vvexp(row, row, &count)
+            var sumExp = 0.0
+            vDSP_sveD(row, 1, &sumExp, speakerLength)
+            if sumExp <= 0.0 || !sumExp.isFinite {
+                var uniform = uniformValue
+                vDSP_vfillD(&uniform, row, 1, speakerLength)
+                buffers.llBase[t] = rowMax
+            } else {
+                var invSum = 1.0 / sumExp
+                vDSP_vsmulD(row, 1, &invSum, row, 1, speakerLength)
+                buffers.llBase[t] = rowMax + log(sumExp)
+            }
+        }
     }
 
     private func reshapeGamma(_ buffer: [Double], frameCount: Int, speakerCount: Int) -> [[Double]] {

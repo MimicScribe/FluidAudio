@@ -12,7 +12,7 @@ struct OfflineSegmentationProcessor {
     )
     private let memoryOptimizer = ANEMemoryOptimizer()
 
-    private let powerset: [[Int]] = [
+    private static let powerset: [[Int]] = [
         [],
         [0],
         [1],
@@ -23,11 +23,28 @@ struct OfflineSegmentationProcessor {
         [0, 1, 2],
     ]
 
+    private static let speakerCount = 3
+
+    // 2026-08-07 MimicScribe fork divergence — #523's minActiveRatio filter +
+    // binary-argmax masks delete ALL embeddings for sparse speakers (hard ship-gate:
+    // 9 merge regressions, sparsest speaker lost in 6/57 files; both changes needed
+    // reverting, ratio alone insufficient); transpose fix from the same PR
+    // deliberately KEPT; revisit only with a sparse-speaker-preserving alternative
+    // (e.g. per-speaker best-N-windows floor instead of a flat ratio).
+    // Pre-computed flat 3×8 mapping matrix for vectorized speaker activation:
+    // Matrix[speaker * powerset.count + class] = 1.0 if speaker in powerset[class], else 0.0
+    private static let speakerToClassMapping: [Float] = (0..<speakerCount).flatMap { speaker in
+        powerset.map { combination in
+            combination.contains(speaker) ? Float(1.0) : Float(0.0)
+        }
+    }
+
     func process(
         audioSamples: [Float],
         segmentationModel: MLModel,
         config: OfflineDiarizerConfig,
-        chunkHandler: SegmentationChunkHandler? = nil
+        chunkHandler: SegmentationChunkHandler? = nil,
+        retainLogProbs: Bool = true
     ) async throws -> SegmentationOutput {
         guard !audioSamples.isEmpty else {
             throw OfflineDiarizationError.noSpeechDetected
@@ -37,7 +54,8 @@ struct OfflineSegmentationProcessor {
             audioSource: ArrayAudioSampleSource(samples: audioSamples),
             segmentationModel: segmentationModel,
             config: config,
-            chunkHandler: chunkHandler
+            chunkHandler: chunkHandler,
+            retainLogProbs: retainLogProbs
         )
     }
 
@@ -49,7 +67,8 @@ struct OfflineSegmentationProcessor {
         config: OfflineDiarizerConfig,
         chunkHandler: SegmentationChunkHandler? = nil,
         maxChunks: Int? = nil,
-        warmup: Bool = true
+        warmup: Bool = true,
+        retainLogProbs: Bool = true
     ) async throws -> SegmentationOutput {
         let totalSamples = audioSource.sampleCount
         guard totalSamples > 0 else {
@@ -60,28 +79,17 @@ struct OfflineSegmentationProcessor {
         let stepSize = config.samplesPerStep
 
         var logProbChunks: [[[Float]]] = []
+        var logProbsArgmax: [Int32] = []
+        var lastClasses = 0
         var weightChunks: [[[Float]]] = []
         var chunkOffsets: [Double] = []
         var frameDuration: Double = 0
         var numFrames = 0
-        let speakerCount = 3
+        let speakerCount = Self.speakerCount
+        let powersetCount = Self.powerset.count
 
-        // 2026-08-07 MimicScribe fork divergence — #523's minActiveRatio filter +
-        // binary-argmax masks delete ALL embeddings for sparse speakers (hard ship-gate:
-        // 9 merge regressions, sparsest speaker lost in 6/57 files; both changes needed
-        // reverting, ratio alone insufficient); transpose fix from the same PR
-        // deliberately KEPT; revisit only with a sparse-speaker-preserving alternative
-        // (e.g. per-speaker best-N-windows floor instead of a flat ratio).
-        // Pre-compute flat mapping matrix for vectorized speaker activation
-        // Matrix[speaker][class] = 1.0 if speaker in powerset[class], else 0.0
-        let speakerToClassMapping: [[Float]] = (0..<speakerCount).map { speaker in
-            powerset.map { combination in
-                combination.contains(speaker) ? Float(1.0) : Float(0.0)
-            }
-        }
-
-        var classHistogram = Array(repeating: 0, count: powerset.count)
-        var classProbabilitySums = Array(repeating: Float.zero, count: powerset.count)
+        var classHistogram = Array(repeating: 0, count: powersetCount)
+        var classProbabilitySums = Array(repeating: Float.zero, count: powersetCount)
         let chunkCallback = chunkHandler
         var chunkEmissionEnabled = chunkCallback != nil
 
@@ -206,9 +214,18 @@ struct OfflineSegmentationProcessor {
 
         var processedAnyBatch = false
         let offsetLimit = maxChunks.map { min(totalSamples, max(1, $0) * stepSize) } ?? totalSamples
+        let estimatedChunks = max(1, (offsetLimit + stepSize - 1) / stepSize)
         var offsetIterator = stride(from: 0, to: offsetLimit, by: stepSize).makeIterator()
         var batchOffsets: [Int] = []
         batchOffsets.reserveCapacity(batchCapacity)
+
+        // Hoisted per-frame scratch buffers reused across all batches, chunks, and frames.
+        var frameLogits: [Float] = []
+        var logProbabilityBuffer: [Float] = []
+        var probabilityBuffer: [Float] = []
+        var logSumExpScratch: [Float] = []
+        var paddedProbabilityBuffer = [Float](repeating: 0, count: powersetCount)
+        var speakerActivationScratch = [Float](repeating: 0, count: speakerCount)
 
         do {
             if warmup { try await performWarmup() }
@@ -305,10 +322,20 @@ struct OfflineSegmentationProcessor {
             frameDuration = config.windowDuration / Double(frames)
             numFrames = frames
 
-            if classes > powerset.count {
+            if classes > powersetCount {
                 logger.error(
-                    "Segmentation model returned \(classes) classes but only \(powerset.count) powerset entries available"
+                    "Segmentation model returned \(classes) classes but only \(powersetCount) powerset entries available"
                 )
+            }
+
+            if frameLogits.count != classes {
+                frameLogits = [Float](repeating: 0, count: classes)
+                logProbabilityBuffer = [Float](repeating: 0, count: classes)
+                probabilityBuffer = [Float](repeating: 0, count: classes)
+                logSumExpScratch = [Float](repeating: 0, count: classes)
+            }
+            if logProbsArgmax.isEmpty, frames > 0 {
+                logProbsArgmax.reserveCapacity(estimatedChunks * frames)
             }
 
             let logitsPointer = logitsArray.dataPointer.assumingMemoryBound(to: Float.self)
@@ -318,13 +345,17 @@ struct OfflineSegmentationProcessor {
                     break
                 }
 
+                lastClasses = classes
                 let offset = batchOffsets[localIndex]
                 chunkOffsets.append(Double(offset) / Double(config.sampleRate))
 
-                var chunkLogProbs = Array(
-                    repeating: Array(repeating: Float.zero, count: classes),
-                    count: frames
-                )
+                var chunkLogProbs: [[Float]] =
+                    retainLogProbs
+                    ? Array(
+                        repeating: Array(repeating: Float.zero, count: classes),
+                        count: frames
+                    )
+                    : []
 
                 var chunkSpeakerProbs = Array(
                     repeating: Array(repeating: Float.zero, count: speakerCount),
@@ -333,46 +364,65 @@ struct OfflineSegmentationProcessor {
 
                 let baseIndex = localIndex * frames * classes
 
-                var frameLogits = [Float](repeating: 0, count: classes)
-                var logProbabilityBuffer = [Float](repeating: 0, count: classes)
-                var probabilityBuffer = [Float](repeating: 0, count: classes)
-
                 for frameIndex in 0..<frames {
                     let start = baseIndex + frameIndex * classes
                     frameLogits.withUnsafeMutableBufferPointer { destination in
-                        destination.baseAddress!.update(from: logitsPointer.advanced(by: start), count: classes)
+                        guard let destinationBase = destination.baseAddress else { return }
+                        destinationBase.update(from: logitsPointer.advanced(by: start), count: classes)
                     }
 
-                    var bestIndex = 0
-                    var bestValue = -Float.greatestFiniteMagnitude
-                    for cls in 0..<classes {
-                        let value = frameLogits[cls]
-                        if value > bestValue {
-                            bestValue = value
-                            bestIndex = cls
+                    let logSumExp = VDSPOperations.logSumExp(frameLogits, scratch: &logSumExpScratch)
+                    var shift = -logSumExp
+                    frameLogits.withUnsafeBufferPointer { source in
+                        logProbabilityBuffer.withUnsafeMutableBufferPointer { destination in
+                            guard
+                                let sourceBase = source.baseAddress,
+                                let destinationBase = destination.baseAddress
+                            else { return }
+                            vDSP_vsadd(
+                                sourceBase,
+                                1,
+                                &shift,
+                                destinationBase,
+                                1,
+                                vDSP_Length(classes)
+                            )
                         }
                     }
 
-                    let logSumExp = VDSPOperations.logSumExp(frameLogits)
-                    var shift = -logSumExp
-                    vDSP_vsadd(
-                        frameLogits,
-                        1,
-                        &shift,
-                        &logProbabilityBuffer,
-                        1,
-                        vDSP_Length(classes)
-                    )
+                    var bestIndex = 0
+                    if classes > 0 {
+                        var bestValue = logProbabilityBuffer[0]
+                        for cls in 1..<classes {
+                            let value = logProbabilityBuffer[cls]
+                            if value > bestValue {
+                                bestValue = value
+                                bestIndex = cls
+                            }
+                        }
+                    }
+                    logProbsArgmax.append(Int32(bestIndex))
 
-                    probabilityBuffer = logProbabilityBuffer
-                    probabilityBuffer.withUnsafeMutableBufferPointer { pointer in
-                        var count = Int32(classes)
-                        vvexpf(pointer.baseAddress!, pointer.baseAddress!, &count)
+                    logProbabilityBuffer.withUnsafeBufferPointer { source in
+                        probabilityBuffer.withUnsafeMutableBufferPointer { destination in
+                            guard
+                                let sourceBase = source.baseAddress,
+                                let destinationBase = destination.baseAddress
+                            else { return }
+                            var count = Int32(classes)
+                            vvexpf(destinationBase, sourceBase, &count)
+                        }
                     }
 
-                    chunkLogProbs[frameIndex].withUnsafeMutableBufferPointer { destination in
-                        logProbabilityBuffer.withUnsafeBufferPointer { source in
-                            destination.baseAddress!.update(from: source.baseAddress!, count: classes)
+                    if retainLogProbs {
+                        chunkLogProbs[frameIndex].withUnsafeMutableBufferPointer { destination in
+                            logProbabilityBuffer.withUnsafeBufferPointer { source in
+                                guard
+                                    let destinationBase = destination.baseAddress,
+                                    let sourceBase = source.baseAddress
+                                else { return }
+                                destinationBase.update(from: sourceBase, count: classes)
+                            }
                         }
                     }
 
@@ -384,13 +434,14 @@ struct OfflineSegmentationProcessor {
                         classHistogram[bestIndex] += 1
                     }
 
-                    let winningClass = min(bestIndex, powerset.count - 1)
-                    let winningSpeakers = powerset[winningClass].filter { $0 < speakerCount }
-                    let winningProbability = probabilityBuffer[winningClass]
+                    let winningClass = min(bestIndex, powersetCount - 1)
+                    let hasWinningSpeaker = Self.powerset[winningClass].contains { $0 < speakerCount }
+                    let winningProbability =
+                        winningClass < probabilityBuffer.count ? probabilityBuffer[winningClass] : 0
                     let emptyProbability =
                         emptyClassIndex < probabilityBuffer.count ? probabilityBuffer[emptyClassIndex] : 0
 
-                    if !winningSpeakers.isEmpty {
+                    if hasWinningSpeaker {
                         winningProbabilitySum += Double(winningProbability)
                         winningProbabilityCount += 1
                         if winningProbability < winningProbabilityMin {
@@ -419,23 +470,35 @@ struct OfflineSegmentationProcessor {
                     // Vectorized speaker activation using matrix-vector multiply
                     // speakerActivations[speaker] = sum of probabilityBuffer[class] where speaker in powerset[class]
                     // Handle case where model outputs fewer classes than powerset entries (e.g., 7 vs 8)
-                    let paddedProbabilityBuffer: [Float]
-                    if probabilityBuffer.count < powerset.count {
-                        paddedProbabilityBuffer =
-                            probabilityBuffer
-                            + [Float](
-                                repeating: 0,
-                                count: powerset.count - probabilityBuffer.count
-                            )
-                    } else {
-                        paddedProbabilityBuffer = Array(probabilityBuffer.prefix(powerset.count))
+                    let copyCount = min(classes, powersetCount)
+                    for index in 0..<copyCount {
+                        paddedProbabilityBuffer[index] = probabilityBuffer[index]
+                    }
+                    if copyCount < powersetCount {
+                        for index in copyCount..<powersetCount {
+                            paddedProbabilityBuffer[index] = 0
+                        }
                     }
 
-                    let speakerActivations = VDSPOperations.matrixVectorMultiply(
-                        matrix: speakerToClassMapping,
-                        vector: paddedProbabilityBuffer
-                    ).map { min(max($0, 0), 1) }
-                    chunkSpeakerProbs[frameIndex] = speakerActivations
+                    VDSPOperations.matrixVectorMultiply(
+                        flatMatrix: Self.speakerToClassMapping,
+                        rows: speakerCount,
+                        columns: powersetCount,
+                        vector: paddedProbabilityBuffer,
+                        result: &speakerActivationScratch
+                    )
+                    for speaker in 0..<speakerCount {
+                        speakerActivationScratch[speaker] = min(max(speakerActivationScratch[speaker], 0), 1)
+                    }
+                    chunkSpeakerProbs[frameIndex].withUnsafeMutableBufferPointer { destination in
+                        speakerActivationScratch.withUnsafeBufferPointer { source in
+                            guard
+                                let destinationBase = destination.baseAddress,
+                                let sourceBase = source.baseAddress
+                            else { return }
+                            destinationBase.update(from: sourceBase, count: speakerCount)
+                        }
+                    }
 
                     let speechProbability = max(0, min(1, 1 - emptyProbability))
                     if speechProbability >= onsetThreshold {
@@ -443,19 +506,12 @@ struct OfflineSegmentationProcessor {
                     }
                 }
 
-                var chunkWeights = Array(
-                    repeating: Array(repeating: Float.zero, count: speakerCount),
-                    count: frames
-                )
-
                 // Pyannote community-1 powerset models provide powerset probabilities that we marginalize
                 // into per-speaker activity weights for each frame (0...1).
-                for frameIndex in 0..<frames {
-                    chunkWeights[frameIndex] = chunkSpeakerProbs[frameIndex]
+                if retainLogProbs {
+                    logProbChunks.append(chunkLogProbs)
                 }
-
-                logProbChunks.append(chunkLogProbs)
-                weightChunks.append(chunkWeights)
+                weightChunks.append(chunkSpeakerProbs)
 
                 if chunkEmissionEnabled, let chunkCallback {
                     let chunkOffsetSeconds = chunkOffsets.last ?? Double(offset) / Double(config.sampleRate)
@@ -463,10 +519,10 @@ struct OfflineSegmentationProcessor {
                         chunkIndex: globalChunkIndex,
                         chunkOffsetSeconds: chunkOffsetSeconds,
                         frameDuration: frameDuration,
-                        logProbs: chunkLogProbs,
-                        speakerWeights: chunkWeights
+                        logProbs: retainLogProbs ? chunkLogProbs : [],
+                        speakerWeights: chunkSpeakerProbs
                     )
-                    if chunkCallback(chunk) == .stop {
+                    if try await chunkCallback(chunk) == .stop {
                         chunkEmissionEnabled = false
                     }
                 }
@@ -504,7 +560,7 @@ struct OfflineSegmentationProcessor {
         }
 
         let totalFramesWithSpeech = speechFrameCount
-        let totalFramesOverall = numFrames * logProbChunks.count
+        let totalFramesOverall = numFrames * weightChunks.count
         if totalFramesOverall > 0 {
             let ratio = Double(totalFramesWithSpeech) / Double(totalFramesOverall)
             let ratioString = String(format: "%.3f", ratio)
@@ -566,11 +622,13 @@ struct OfflineSegmentationProcessor {
         return SegmentationOutput(
             logProbs: logProbChunks,
             speakerWeights: weightChunks,
-            numChunks: logProbChunks.count,
+            numChunks: weightChunks.count,
             numFrames: numFrames,
             numSpeakers: speakerCount,
             chunkOffsets: chunkOffsets,
-            frameDuration: frameDuration
+            frameDuration: frameDuration,
+            logProbsArgmax: logProbsArgmax,
+            logProbsClasses: lastClasses
         )
     }
 

@@ -66,6 +66,53 @@ enum VDSPOperations {
         return result
     }
 
+    static func matrixVectorMultiply(
+        flatMatrix: [Float],
+        rows: Int,
+        columns: Int,
+        vector: [Float],
+        result: inout [Float]
+    ) {
+        guard rows > 0 else { return }
+        precondition(columns == vector.count, "Dimension mismatch")
+        precondition(flatMatrix.count == rows * columns, "Flat matrix size mismatch")
+        if result.count != rows {
+            result = [Float](repeating: 0, count: rows)
+        }
+        if columns == 0 {
+            for index in 0..<rows {
+                result[index] = 0
+            }
+            return
+        }
+
+        flatMatrix.withUnsafeBufferPointer { matrixPointer in
+            vector.withUnsafeBufferPointer { vectorPointer in
+                result.withUnsafeMutableBufferPointer { resultPointer in
+                    guard
+                        let matrixBase = matrixPointer.baseAddress,
+                        let vectorBase = vectorPointer.baseAddress,
+                        let resultBase = resultPointer.baseAddress
+                    else { return }
+                    cblas_sgemv(
+                        CblasRowMajor,
+                        CblasNoTrans,
+                        Int32(rows),
+                        Int32(columns),
+                        1.0,
+                        matrixBase,
+                        Int32(columns),
+                        vectorBase,
+                        1,
+                        0.0,
+                        resultBase,
+                        1
+                    )
+                }
+            }
+        }
+    }
+
     static func matrixMultiply(a: [[Float]], b: [[Float]]) -> [[Float]] {
         guard
             let aColumns = a.first?.count,
@@ -150,6 +197,32 @@ enum VDSPOperations {
         var count = Int32(input.count)
         vvexpf(&shifted, shifted, &count)
         vDSP_sve(shifted, 1, &sum, vDSP_Length(input.count))
+
+        return log(sum) + maxElement
+    }
+
+    static func logSumExp(_ input: [Float], scratch: inout [Float]) -> Float {
+        guard let maxElement = input.max() else { return -Float.infinity }
+        let elementCount = input.count
+        if scratch.count < elementCount {
+            scratch = [Float](repeating: 0, count: elementCount)
+        }
+
+        var sum: Float = 0
+        var mutableShift = -maxElement
+        var count = Int32(elementCount)
+
+        input.withUnsafeBufferPointer { inputPointer in
+            scratch.withUnsafeMutableBufferPointer { scratchPointer in
+                guard
+                    let inputBase = inputPointer.baseAddress,
+                    let scratchBase = scratchPointer.baseAddress
+                else { return }
+                vDSP_vsadd(inputBase, 1, &mutableShift, scratchBase, 1, vDSP_Length(elementCount))
+                vvexpf(scratchBase, scratchBase, &count)
+                vDSP_sve(scratchBase, 1, &sum, vDSP_Length(elementCount))
+            }
+        }
 
         return log(sum) + maxElement
     }

@@ -2,6 +2,78 @@ import Accelerate
 import CoreML
 import Foundation
 import OSLog
+import os
+
+@available(macOS 14.0, iOS 17.0, *)
+private final class PLDABufferPool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var outputBackingsRejected = false
+    private var inputPool: [Int: [MLMultiArray]] = [:]
+    private var outputPool: [Int: [MLMultiArray]] = [:]
+
+    func checkoutInput(
+        batchSize: Int,
+        embeddingDimension: Int,
+        memoryOptimizer: ANEMemoryOptimizer
+    ) throws -> MLMultiArray {
+        lock.lock()
+        let recycled = inputPool[batchSize]?.popLast()
+        lock.unlock()
+        if let recycled {
+            return recycled
+        }
+        return try memoryOptimizer.createAlignedArray(
+            shape: [NSNumber(value: batchSize), NSNumber(value: embeddingDimension)],
+            dataType: .float32
+        )
+    }
+
+    func returnInput(_ array: MLMultiArray, batchSize: Int) {
+        lock.lock()
+        var list = inputPool[batchSize] ?? []
+        if list.count < 4 {
+            list.append(array)
+            inputPool[batchSize] = list
+        }
+        lock.unlock()
+    }
+
+    func checkoutOutputBacking(batchSize: Int, rhoDimension: Int) throws -> MLMultiArray? {
+        lock.lock()
+        if outputBackingsRejected {
+            lock.unlock()
+            return nil
+        }
+        let existing = outputPool[batchSize]?.popLast()
+        lock.unlock()
+        if let existing {
+            return existing
+        }
+        return try MLMultiArray(
+            shape: [NSNumber(value: batchSize), NSNumber(value: rhoDimension)],
+            dataType: .float32
+        )
+    }
+
+    func returnOutputBacking(_ array: MLMultiArray, batchSize: Int) {
+        lock.lock()
+        if !outputBackingsRejected {
+            var list = outputPool[batchSize] ?? []
+            if list.count < 4 {
+                list.append(array)
+                outputPool[batchSize] = list
+            }
+        }
+        lock.unlock()
+    }
+
+    func markOutputBackingsRejected() {
+        lock.lock()
+        outputBackingsRejected = true
+        outputPool.removeAll()
+        lock.unlock()
+    }
+}
 
 @available(macOS 14.0, iOS 17.0, *)
 public struct PLDATransform {
@@ -9,6 +81,8 @@ public struct PLDATransform {
     private let psi: [Double]
     private let memoryOptimizer = ANEMemoryOptimizer()
     private let logger = AppLogger(category: "OfflinePLDA")
+    private let bufferPool = PLDABufferPool()
+    private let supportsRhoOutputBacking: Bool
 
     private let embeddingDimension = 256
     private let rhoDimension = 128
@@ -17,13 +91,23 @@ public struct PLDATransform {
     public init(pldaRhoModel: MLModel, psi: [Double]) {
         self.pldaRhoModel = pldaRhoModel
         self.psi = psi
+        let outputs = pldaRhoModel.modelDescription.outputDescriptionsByName
+        if outputs.count == 1,
+            let rhoDescription = outputs["rho"],
+            rhoDescription.type == .multiArray,
+            rhoDescription.multiArrayConstraint?.dataType == .float32
+        {
+            self.supportsRhoOutputBacking = true
+        } else {
+            self.supportsRhoOutputBacking = false
+        }
     }
 
     public var phiParameters: [Double] { psi }
 
     /// Transform a sequence of 256-dimensional embeddings into 128-dimensional
     /// PLDA-space rho features using the Core ML model exported from Pyannote.
-    public func transform(_ embeddings: [[Float]]) async throws -> [[Double]] {
+    public func transform(_ embeddings: [[Float]], warmup: Bool = false) async throws -> [[Double]] {
         guard !embeddings.isEmpty else { return [] }
 
         for embedding in embeddings {
@@ -37,10 +121,12 @@ public struct PLDATransform {
         var results: [[Double]] = []
         results.reserveCapacity(embeddings.count)
 
-        do {
-            try await performWarmup()
-        } catch {
-            logger.debug("PLDA warmup skipped due to error: \(error.localizedDescription)")
+        if warmup {
+            do {
+                try await performWarmup()
+            } catch {
+                logger.debug("PLDA warmup skipped due to error: \(error.localizedDescription)")
+            }
         }
 
         var startIndex = 0
@@ -63,7 +149,7 @@ public struct PLDATransform {
                 "Expected \(embeddingDimension)-dim embedding, got \(embedding.count)"
             )
         }
-        let transformed = try await transform([embedding])
+        let transformed = try await transform([embedding], warmup: false)
         return transformed.first ?? []
     }
 
@@ -159,15 +245,22 @@ public struct PLDATransform {
             )
         }
 
-        let shape: [NSNumber] = [NSNumber(value: embeddings.count), NSNumber(value: embeddingDimension)]
-        let inputArray = try memoryOptimizer.createAlignedArray(shape: shape, dataType: .float32)
+        let batchSize = embeddings.count
+        let inputArray = try bufferPool.checkoutInput(
+            batchSize: batchSize,
+            embeddingDimension: embeddingDimension,
+            memoryOptimizer: memoryOptimizer
+        )
+        defer { bufferPool.returnInput(inputArray, batchSize: batchSize) }
+
         let pointer = inputArray.dataPointer.assumingMemoryBound(to: Float.self)
 
         for (batchIndex, embedding) in embeddings.enumerated() {
             let base = batchIndex * embeddingDimension
             embedding.withUnsafeBufferPointer { buffer in
+                guard let sourceBase = buffer.baseAddress else { return }
                 vDSP_mmov(
-                    buffer.baseAddress!,
+                    sourceBase,
                     pointer.advanced(by: base),
                     vDSP_Length(embeddingDimension),
                     1,
@@ -177,59 +270,98 @@ public struct PLDATransform {
             }
         }
 
-        let provider = ZeroCopyDiarizerFeatureProvider(
-            features: ["embeddings": MLFeatureValue(multiArray: inputArray)]
-        )
-        let options = MLPredictionOptions()
-        inputArray.prefetchToNeuralEngine()
-
-        let output = try await pldaRhoModel.prediction(from: provider, options: options)
-
-        guard let rhoArray = output.featureValue(for: "rho")?.multiArrayValue else {
-            throw OfflineDiarizationError.processingFailed("PldaRho model did not produce rho output")
+        let leasedOutputBacking: MLMultiArray? =
+            supportsRhoOutputBacking
+            ? try bufferPool.checkoutOutputBacking(batchSize: batchSize, rhoDimension: rhoDimension)
+            : nil
+        defer {
+            if let leasedOutputBacking {
+                bufferPool.returnOutputBacking(leasedOutputBacking, batchSize: batchSize)
+            }
         }
 
-        let rhoPointer = rhoArray.dataPointer.assumingMemoryBound(to: Float.self)
-        var results: [[Double]] = []
-        results.reserveCapacity(embeddings.count)
+        let (provider, options): (ZeroCopyDiarizerFeatureProvider, MLPredictionOptions) =
+            autoreleasepool {
+                let provider = ZeroCopyDiarizerFeatureProvider(
+                    features: ["embeddings": MLFeatureValue(multiArray: inputArray)]
+                )
+                let options = MLPredictionOptions()
+                if let leasedOutputBacking {
+                    options.outputBackings = ["rho": leasedOutputBacking]
+                }
+                return (provider, options)
+            }
 
-        let totalRhoCount = embeddings.count * rhoDimension
-        var rhoScratch = [Double](repeating: 0, count: totalRhoCount)
-
-        let floatPointer = UnsafePointer<Float>(rhoPointer)
-        let sourceBuffer = UnsafeBufferPointer(start: floatPointer, count: totalRhoCount)
-        rhoScratch.withUnsafeMutableBufferPointer { dest in
-            guard let destBase = dest.baseAddress else { return }
-            var destinationBuffer = UnsafeMutableBufferPointer(start: destBase, count: totalRhoCount)
-            vDSP.convertElements(of: sourceBuffer, to: &destinationBuffer)
+        let rhoArray: MLMultiArray
+        do {
+            let output = try await pldaRhoModel.prediction(from: provider, options: options)
+            rhoArray = try autoreleasepool {
+                guard let array = output.featureValue(for: "rho")?.multiArrayValue else {
+                    throw OfflineDiarizationError.processingFailed("PldaRho model did not produce rho output")
+                }
+                return array
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            guard leasedOutputBacking != nil, !Task.isCancelled else { throw error }
+            bufferPool.markOutputBackingsRejected()
+            logger.debug(
+                "PLDA rho outputBackings rejected; retrying without outputBackings: \(error.localizedDescription)"
+            )
+            let retryOptions = autoreleasepool { MLPredictionOptions() }
+            let output = try await pldaRhoModel.prediction(from: provider, options: retryOptions)
+            rhoArray = try autoreleasepool {
+                guard let array = output.featureValue(for: "rho")?.multiArrayValue else {
+                    throw OfflineDiarizationError.processingFailed("PldaRho model did not produce rho output")
+                }
+                return array
+            }
         }
 
-        for batchIndex in 0..<embeddings.count {
-            let start = batchIndex * rhoDimension
-            let end = start + rhoDimension
-            let rhoSlice = Array(rhoScratch[start..<end])
-            results.append(rhoSlice)
-        }
+        return autoreleasepool {
+            let rhoPointer = rhoArray.dataPointer.assumingMemoryBound(to: Float.self)
+            var results: [[Double]] = []
+            results.reserveCapacity(embeddings.count)
 
-        return results
+            let totalRhoCount = embeddings.count * rhoDimension
+            var rhoScratch = [Double](repeating: 0, count: totalRhoCount)
+
+            let floatPointer = UnsafePointer<Float>(rhoPointer)
+            let sourceBuffer = UnsafeBufferPointer(start: floatPointer, count: totalRhoCount)
+            rhoScratch.withUnsafeMutableBufferPointer { dest in
+                guard let destBase = dest.baseAddress else { return }
+                var destinationBuffer = UnsafeMutableBufferPointer(start: destBase, count: totalRhoCount)
+                vDSP.convertElements(of: sourceBuffer, to: &destinationBuffer)
+            }
+
+            for batchIndex in 0..<embeddings.count {
+                let start = batchIndex * rhoDimension
+                let end = start + rhoDimension
+                let rhoSlice = Array(rhoScratch[start..<end])
+                results.append(rhoSlice)
+            }
+
+            return results
+        }
     }
 
     private func performWarmup() async throws {
-        let warmupShape: [NSNumber] = [1, NSNumber(value: embeddingDimension)]
-        let warmupKey = "offline_plda_warmup_embedding_\(embeddingDimension)"
-        let warmupArray = try memoryOptimizer.getPooledBuffer(
-            key: warmupKey,
-            shape: warmupShape,
-            dataType: .float32
+        let warmupArray = try bufferPool.checkoutInput(
+            batchSize: 1,
+            embeddingDimension: embeddingDimension,
+            memoryOptimizer: memoryOptimizer
         )
+        defer { bufferPool.returnInput(warmupArray, batchSize: 1) }
         let pointer = warmupArray.dataPointer.assumingMemoryBound(to: Float.self)
         vDSP_vclr(pointer, 1, vDSP_Length(warmupArray.count))
 
-        let provider = ZeroCopyDiarizerFeatureProvider(
-            features: ["embeddings": MLFeatureValue(multiArray: warmupArray)]
-        )
-        let options = MLPredictionOptions()
-        warmupArray.prefetchToNeuralEngine()
+        let (provider, options): (ZeroCopyDiarizerFeatureProvider, MLPredictionOptions) = autoreleasepool {
+            let provider = ZeroCopyDiarizerFeatureProvider(
+                features: ["embeddings": MLFeatureValue(multiArray: warmupArray)]
+            )
+            return (provider, MLPredictionOptions())
+        }
         _ = try await pldaRhoModel.prediction(from: provider, options: options)
     }
 }

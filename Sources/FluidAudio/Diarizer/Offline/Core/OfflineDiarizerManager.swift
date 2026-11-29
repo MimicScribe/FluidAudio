@@ -248,75 +248,94 @@ public final class OfflineDiarizerManager {
         let totalChunks = max(
             1, (audioSource.sampleCount + config.samplesPerStep - 1) / config.samplesPerStep)
 
-        let streamPair = AsyncThrowingStream<SegmentationChunk, Error>.makeStream()
-        let chunkStream = streamPair.stream
-        let chunkContinuation = streamPair.continuation
+        enum PrepareChildResult: Sendable {
+            case segmentation(SegmentationOutput, TimeInterval)
+            case embedding([TimedEmbedding], EmbeddingSkipCarry?, TimeInterval)
+        }
+
+        let channel = BoundedAsyncChannel<SegmentationChunk>(capacity: 64)
 
         let capturedModels = models
         let capturedConfig = config
 
-        let segmentationTask = Task.detached(priority: .userInitiated) {
-            [capturedModels, capturedConfig] () throws -> (SegmentationOutput, TimeInterval) in
-            let processor = OfflineSegmentationProcessor()
-            let start = Date()
-            do {
-                let segmentation = try await processor.process(
-                    audioSource: audioSource,
-                    segmentationModel: capturedModels.segmentationModel,
-                    config: capturedConfig,
-                    chunkHandler: { chunk in
-                        progressCallback?(chunk.chunkIndex + 1, totalChunks)
-                        switch chunkContinuation.yield(chunk) {
-                        case .enqueued, .dropped:
-                            return .continue
-                        case .terminated:
-                            return .stop
-                        @unknown default:
-                            return .stop
-                        }
-                    },
-                    maxChunks: maxChunks,
-                    warmup: warmup
+        let (segmentationResult, embeddingResult): (
+            (SegmentationOutput, TimeInterval),
+            (([TimedEmbedding], EmbeddingSkipCarry?), TimeInterval)
+        ) = try await withThrowingTaskGroup(of: PrepareChildResult.self) { group in
+            group.addTask(priority: .userInitiated) {
+                let processor = OfflineSegmentationProcessor()
+                let start = Date()
+                do {
+                    let segmentation = try await processor.process(
+                        audioSource: audioSource,
+                        segmentationModel: capturedModels.segmentationModel,
+                        config: capturedConfig,
+                        chunkHandler: { chunk in
+                            progressCallback?(chunk.chunkIndex + 1, totalChunks)
+                            return try await channel.send(chunk) ? .continue : .stop
+                        },
+                        maxChunks: maxChunks,
+                        warmup: warmup,
+                        retainLogProbs: false
+                    )
+                    channel.finish()
+                    return .segmentation(segmentation, Date().timeIntervalSince(start))
+                } catch {
+                    channel.finish(throwing: error)
+                    throw error
+                }
+            }
+
+            group.addTask(priority: .userInitiated) {
+                let extractor = OfflineEmbeddingExtractor(
+                    fbankModel: capturedModels.fbankModel,
+                    embeddingModel: capturedModels.embeddingModel,
+                    pldaTransform: PLDATransform(
+                        pldaRhoModel: capturedModels.pldaRhoModel,
+                        psi: capturedModels.pldaPsi
+                    ),
+                    config: capturedConfig
                 )
-                chunkContinuation.finish()
-                return (segmentation, Date().timeIntervalSince(start))
+                let start = Date()
+                do {
+                    let extracted = try await extractor.extractEmbeddings(
+                        audioSource: audioSource,
+                        segmentationStream: channel,
+                        carryIn: skipCarryIn,
+                        captureCarryAfterChunk: captureSkipCarryAfterChunk,
+                        warmup: warmup
+                    )
+                    return .embedding(extracted.embeddings, extracted.carryOut, Date().timeIntervalSince(start))
+                } catch {
+                    channel.finish(throwing: error)
+                    throw error
+                }
+            }
+
+            var segmentationOutput: (SegmentationOutput, TimeInterval)?
+            var embeddingOutput: (([TimedEmbedding], EmbeddingSkipCarry?), TimeInterval)?
+
+            do {
+                for try await result in group {
+                    switch result {
+                    case .segmentation(let output, let duration):
+                        segmentationOutput = (output, duration)
+                    case .embedding(let embeddings, let carryOut, let duration):
+                        embeddingOutput = ((embeddings, carryOut), duration)
+                    }
+                }
             } catch {
-                chunkContinuation.finish(throwing: error)
+                group.cancelAll()
+                channel.finish(throwing: error)
                 throw error
             }
-        }
 
-        let embeddingTask = Task.detached(priority: .userInitiated) {
-            [capturedModels, capturedConfig] () throws -> (([TimedEmbedding], EmbeddingSkipCarry?), TimeInterval) in
-            let extractor = OfflineEmbeddingExtractor(
-                fbankModel: capturedModels.fbankModel,
-                embeddingModel: capturedModels.embeddingModel,
-                pldaTransform: PLDATransform(pldaRhoModel: capturedModels.pldaRhoModel, psi: capturedModels.pldaPsi),
-                config: capturedConfig
-            )
-            let start = Date()
-            let extracted = try await extractor.extractEmbeddings(
-                audioSource: audioSource,
-                segmentationStream: chunkStream,
-                carryIn: skipCarryIn,
-                captureCarryAfterChunk: captureSkipCarryAfterChunk,
-                warmup: warmup
-            )
-            return ((extracted.embeddings, extracted.carryOut), Date().timeIntervalSince(start))
-        }
-
-        let segmentationResult: (SegmentationOutput, TimeInterval)
-        let embeddingResult: (([TimedEmbedding], EmbeddingSkipCarry?), TimeInterval)
-        do {
-            async let awaitedSegmentation = segmentationTask.value
-            async let awaitedEmbeddings = embeddingTask.value
-            segmentationResult = try await awaitedSegmentation
-            embeddingResult = try await awaitedEmbeddings
-        } catch {
-            segmentationTask.cancel()
-            embeddingTask.cancel()
-            chunkContinuation.finish(throwing: error)
-            throw error
+            guard let segmentationOutput, let embeddingOutput else {
+                throw OfflineDiarizationError.processingFailed(
+                    "Diarization prepare task group finished without both segmentation and embedding outputs"
+                )
+            }
+            return (segmentationOutput, embeddingOutput)
         }
 
         let (segmentation, segmentationTime) = segmentationResult

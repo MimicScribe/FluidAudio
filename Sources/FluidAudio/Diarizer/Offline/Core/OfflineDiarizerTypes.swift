@@ -573,6 +573,10 @@ public struct SegmentationOutput: Sendable {
     public let numSpeakers: Int
     public let chunkOffsets: [Double]
     public let frameDuration: Double
+    /// Flat row-major powerset argmax per frame (`[numChunks * numFrames]`, index `chunk * numFrames + frame`).
+    public let logProbsArgmax: [Int32]
+    /// Number of powerset classes per frame in `logProbs` (`0` when empty).
+    public let logProbsClasses: Int
 
     public init(
         logProbs: [[[Float]]],
@@ -581,7 +585,9 @@ public struct SegmentationOutput: Sendable {
         numFrames: Int,
         numSpeakers: Int,
         chunkOffsets: [Double] = [],
-        frameDuration: Double = 0
+        frameDuration: Double = 0,
+        logProbsArgmax: [Int32] = [],
+        logProbsClasses: Int = 0
     ) {
         self.logProbs = logProbs
         self.speakerWeights = speakerWeights
@@ -590,6 +596,8 @@ public struct SegmentationOutput: Sendable {
         self.numSpeakers = numSpeakers
         self.chunkOffsets = chunkOffsets
         self.frameDuration = frameDuration
+        self.logProbsArgmax = logProbsArgmax
+        self.logProbsClasses = logProbsClasses
     }
 }
 
@@ -622,7 +630,7 @@ enum SegmentationChunkContinuation: Sendable {
     case stop
 }
 
-typealias SegmentationChunkHandler = @Sendable (SegmentationChunk) -> SegmentationChunkContinuation
+typealias SegmentationChunkHandler = @Sendable (SegmentationChunk) async throws -> SegmentationChunkContinuation
 
 /// Result returned by the VBx refinement step.
 @available(macOS 13.0, iOS 16.0, *)
