@@ -273,4 +273,68 @@ final class VBxClusteringPruningTests: XCTestCase {
             }
         }
     }
+
+    func testRunVBxCompactEdgeCasesPartialSeedSingleSpeakerSmoothingAndZeroIter() throws {
+        let dim = 8
+        let frameCount = 20
+        var rhoFeatures: [[Double]] = []
+        var flatFeatures = [Double](repeating: 0.0, count: frameCount * dim)
+        for t in 0..<frameCount {
+            var row = [Double](repeating: 0.0, count: dim)
+            for d in 0..<dim {
+                let v = (d < 4 ? (t < 10 ? 3.0 : -1.0) : (t < 10 ? -1.0 : 3.0)) + 0.05 * Double((t + d) % 5)
+                row[d] = v
+                flatFeatures[t * dim + d] = v
+            }
+            rhoFeatures.append(row)
+        }
+        let phi = [Double](repeating: 1.0, count: dim)
+
+        // 1. Partial seeding + smoothing == 0 and smoothing < 0 + K == 1.
+        let configs: [(speakerCount: Int, seedCount: Int, smoothing: Double)] = [
+            (speakerCount: 1, seedCount: frameCount, smoothing: 7.0),
+            (speakerCount: 3, seedCount: 12, smoothing: 7.0),
+            (speakerCount: 3, seedCount: frameCount, smoothing: 0.0),
+            (speakerCount: 3, seedCount: frameCount, smoothing: -1.0),
+            (speakerCount: 3, seedCount: 0, smoothing: 7.0),
+        ]
+        for cfg in configs {
+            let initialClusters = (0..<cfg.seedCount).map { $0 % cfg.speakerCount }
+            var initialGamma = [Double](repeating: 0.0, count: frameCount * cfg.speakerCount)
+            if !initialClusters.isEmpty {
+                for (idx, c) in initialClusters.enumerated() {
+                    initialGamma[idx * cfg.speakerCount + c] = 1.0
+                }
+            } else {
+                let u = 1.0 / Double(cfg.speakerCount)
+                initialGamma = [Double](repeating: u, count: frameCount * cfg.speakerCount)
+            }
+            let ref = try VBxClustering.runVBx(
+                features: flatFeatures, frameCount: frameCount, dimension: dim, phi: phi,
+                initialGamma: initialGamma, speakerCount: cfg.speakerCount, maxIterations: 6,
+                epsilon: 1e-6, Fa: 1.0, Fb: 1.0, initSmoothing: cfg.smoothing
+            )
+            let cmp = try VBxClustering.runVBxCompact(
+                rhoFeatures: rhoFeatures, frameCount: frameCount, dimension: dim, phi: phi,
+                initialClusters: initialClusters, speakerCount: cfg.speakerCount, maxIterations: 6,
+                epsilon: 1e-6, Fa: 1.0, Fb: 1.0, initSmoothing: cfg.smoothing
+            )
+            XCTAssertEqual(cmp.elbos.count, ref.elbos.count)
+            for i in 0..<ref.elbos.count {
+                XCTAssertEqual(cmp.elbos[i], ref.elbos[i], accuracy: 1e-9)
+            }
+            for (localIdx, origIdx) in cmp.activeIndices.enumerated() {
+                XCTAssertEqual(cmp.pi[localIdx], ref.pi[origIdx], accuracy: 1e-12)
+            }
+        }
+
+        // 2. maxIterations == 0 must not crash or read out of bounds.
+        let zeroIter = try VBxClustering.runVBxCompact(
+            rhoFeatures: rhoFeatures, frameCount: frameCount, dimension: dim, phi: phi,
+            initialClusters: Array(repeating: 0, count: frameCount), speakerCount: 2,
+            maxIterations: 0, epsilon: 1e-6, Fa: 1.0, Fb: 1.0, initSmoothing: 7.0
+        )
+        XCTAssertTrue(zeroIter.gammaFlat.isEmpty)
+        XCTAssertTrue(zeroIter.elbos.isEmpty)
+    }
 }

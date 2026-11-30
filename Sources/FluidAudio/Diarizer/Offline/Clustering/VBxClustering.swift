@@ -221,7 +221,7 @@ public struct VBxClustering {
             )
             let activeCount = result.activeIndices.count
             var hardAssignments = [Int](repeating: 0, count: frameCount)
-            if activeCount > 0 {
+            if activeCount > 0, result.gammaFlat.count >= frameCount * activeCount {
                 result.gammaFlat.withUnsafeBufferPointer { gammaPtr in
                     guard let base = gammaPtr.baseAddress else { return }
                     for t in 0..<frameCount {
@@ -239,6 +239,10 @@ public struct VBxClustering {
                         }
                         hardAssignments[t] = result.activeIndices[bestLocal]
                     }
+                }
+            } else if !initialClusters.isEmpty {
+                for t in 0..<min(frameCount, initialClusters.count) {
+                    hardAssignments[t] = max(0, min(initialClusters[t], speakerCount - 1))
                 }
             }
             let output = VBxCompactOutput(
@@ -784,8 +788,14 @@ public struct VBxClustering {
         }
 
         let compactCount = frameCount * currentSpeakerCount
-        let compactGamma =
-            gamma.count == compactCount ? gamma : Array(gamma.prefix(compactCount))
+        let compactGamma: [Double]
+        if gamma.isEmpty {
+            compactGamma = []
+        } else if gamma.count == compactCount {
+            compactGamma = gamma
+        } else {
+            compactGamma = Array(gamma.prefix(compactCount))
+        }
         return (
             gammaFlat: compactGamma,
             activeIndices: Array(activeToOriginal.prefix(currentSpeakerCount)),
