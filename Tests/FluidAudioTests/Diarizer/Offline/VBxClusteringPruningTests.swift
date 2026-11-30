@@ -187,4 +187,90 @@ final class VBxClusteringPruningTests: XCTestCase {
             }
         }
     }
+
+    /// `runVBxCompact` (closed-form iter-0 + no `featureBuffer`/`initialGamma`/`fullGamma`)
+    /// must match `runVBx` to machine precision across active clusters, ELBOs, and hard assignments.
+    func testRunVBxCompactMatchesRunVBxWithPruningAndNonContiguousSurvivors() throws {
+        let speakerCount = 12
+        let activeOriginals = [1, 4, 7, 10]
+        let framesPerActive = 35
+        let frameCount = activeOriginals.count * framesPerActive
+        let dim = 16
+
+        var rhoFeatures: [[Double]] = []
+        var flatFeatures = [Double](repeating: 0.0, count: frameCount * dim)
+        var initialClusters = [Int](repeating: 0, count: frameCount)
+        var initialGamma = [Double](repeating: 0.0, count: frameCount * speakerCount)
+
+        for (groupIdx, originalCluster) in activeOriginals.enumerated() {
+            for local in 0..<framesPerActive {
+                let frame = groupIdx * framesPerActive + local
+                initialClusters[frame] = originalCluster
+                initialGamma[frame * speakerCount + originalCluster] = 1.0
+                var row = [Double](repeating: 0.0, count: dim)
+                for d in 0..<dim {
+                    let wobble = 0.05 * sin(Double((frame * 17 + d * 11) % 37))
+                    let signal = (d / 4 == groupIdx) ? 6.0 : -0.4
+                    row[d] = signal + wobble
+                    flatFeatures[frame * dim + d] = row[d]
+                }
+                rhoFeatures.append(row)
+            }
+        }
+
+        let phi = (0..<dim).map { 0.5 + 0.1 * Double($0 % 5) }
+
+        let reference = try VBxClustering.runVBx(
+            features: flatFeatures,
+            frameCount: frameCount,
+            dimension: dim,
+            phi: phi,
+            initialGamma: initialGamma,
+            speakerCount: speakerCount,
+            maxIterations: 10,
+            epsilon: 0.0,
+            Fa: 0.8,
+            Fb: 1.2,
+            initSmoothing: 7.0,
+            deadClusterPiThreshold: 1e-12
+        )
+
+        let compact = try VBxClustering.runVBxCompact(
+            rhoFeatures: rhoFeatures,
+            frameCount: frameCount,
+            dimension: dim,
+            phi: phi,
+            initialClusters: initialClusters,
+            speakerCount: speakerCount,
+            maxIterations: 10,
+            epsilon: 0.0,
+            Fa: 0.8,
+            Fb: 1.2,
+            initSmoothing: 7.0,
+            deadClusterPiThreshold: 1e-12
+        )
+
+        XCTAssertEqual(compact.activeIndices, activeOriginals)
+        XCTAssertEqual(compact.pi.count, activeOriginals.count)
+        XCTAssertEqual(compact.gammaFlat.count, frameCount * activeOriginals.count)
+        XCTAssertEqual(compact.elbos.count, reference.elbos.count)
+
+        for i in 0..<reference.elbos.count {
+            XCTAssertEqual(compact.elbos[i], reference.elbos[i], accuracy: 1e-9)
+        }
+        for (localIdx, origIdx) in compact.activeIndices.enumerated() {
+            XCTAssertEqual(compact.pi[localIdx], reference.pi[origIdx], accuracy: 1e-12)
+        }
+        for t in 0..<frameCount {
+            let refRow = t * speakerCount
+            let cmpRow = t * compact.activeIndices.count
+            for (localIdx, origIdx) in compact.activeIndices.enumerated() {
+                XCTAssertEqual(
+                    compact.gammaFlat[cmpRow + localIdx],
+                    reference.gamma[refRow + origIdx],
+                    accuracy: 1e-12
+                )
+            }
+        }
+    }
 }

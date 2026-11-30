@@ -840,6 +840,44 @@ public struct VBxOutput: Sendable {
     }
 }
 
+/// Compact, active-cluster-only result returned by `VBxClustering.refineCompact`.
+/// Avoids scattering dead columns back into a `frameCount × K_0` matrix and avoids
+/// allocating `frameCount` separate `[Double]` row arrays (`reshapeGamma`).
+@available(macOS 13.0, iOS 16.0, *)
+public struct VBxCompactOutput: Sendable {
+    /// Row-major `frameCount × activeIndices.count` posterior matrix.
+    public let gammaFlat: [Double]
+    /// Original cluster index (`0..<originalSpeakerCount`) for each active column in `gammaFlat` and `pi`.
+    public let activeIndices: [Int]
+    /// Mixture weights aligned with `activeIndices` (length `activeIndices.count`).
+    public let pi: [Double]
+    /// Per-frame hard argmax cluster assignments in original cluster index space (length `frameCount`).
+    public let hardClusters: [Int]
+    public let frameCount: Int
+    public let originalSpeakerCount: Int
+    public let elbos: [Double]
+
+    public var activeSpeakerCount: Int { activeIndices.count }
+
+    public init(
+        gammaFlat: [Double],
+        activeIndices: [Int],
+        pi: [Double],
+        hardClusters: [Int],
+        frameCount: Int,
+        originalSpeakerCount: Int,
+        elbos: [Double]
+    ) {
+        self.gammaFlat = gammaFlat
+        self.activeIndices = activeIndices
+        self.pi = pi
+        self.hardClusters = hardClusters
+        self.frameCount = frameCount
+        self.originalSpeakerCount = originalSpeakerCount
+        self.elbos = elbos
+    }
+}
+
 /// Intermediate representation of an embedding associated with its timeline.
 @available(macOS 13.0, iOS 16.0, *)
 struct TimedEmbedding: Sendable {

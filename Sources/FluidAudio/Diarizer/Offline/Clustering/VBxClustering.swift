@@ -164,6 +164,636 @@ public struct VBxClustering {
         return output
     }
 
+    /// Memory- and CPU-compact VBx refinement returning only surviving active clusters in a
+    /// single flat `frameCount × activeSpeakerCount` posterior buffer (`VBxCompactOutput`).
+    ///
+    /// Numerically equivalent to `refine(rhoFeatures:initialClusters:)` (within ~1e-12):
+    /// - Builds `rho` and `G` directly from `rhoFeatures` without an intermediate `featureBuffer`.
+    /// - Computes iteration-0 `gammaSum` and `gamma^T · rho` from the exact 2-value closed-form
+    ///   softmax of one-hot `initialClusters` (eliminating `initialGamma`, its CoW copy, the
+    ///   `T × K_0` `vvexp` pass, and the iter-0 `T × K_0 × D` GEMM).
+    /// - Allocates `gamma` once for iter 0's `rho · alpha^T` output, keeps dead-cluster pruning,
+    ///   and returns compact active columns without `fullGamma` scatter or `reshapeGamma`.
+    public func refineCompact(
+        rhoFeatures: [[Double]],
+        initialClusters: [Int]
+    ) -> VBxCompactOutput {
+        guard !rhoFeatures.isEmpty else {
+            return VBxCompactOutput(
+                gammaFlat: [], activeIndices: [], pi: [], hardClusters: [],
+                frameCount: 0, originalSpeakerCount: 0, elbos: []
+            )
+        }
+
+        let frameCount = rhoFeatures.count
+        guard let dimension = rhoFeatures.first?.count, dimension > 0 else {
+            logger.error("VBx received empty feature vectors")
+            return VBxCompactOutput(
+                gammaFlat: [], activeIndices: [], pi: [], hardClusters: [],
+                frameCount: 0, originalSpeakerCount: 0, elbos: []
+            )
+        }
+
+        let vbxState = signposter.beginInterval("VBx Clustering Algorithm (Compact)")
+
+        var phi = pldaTransform.phiParameters
+        if phi.count != dimension {
+            logger.warning(
+                "PLDA psi dimension (\(phi.count)) mismatches rho dimension (\(dimension)); falling back to identity")
+            phi = Array(repeating: 1.0, count: dimension)
+        }
+
+        let speakerCount = max(1, Set(initialClusters).count)
+
+        do {
+            let result = try Self.runVBxCompact(
+                rhoFeatures: rhoFeatures,
+                frameCount: frameCount,
+                dimension: dimension,
+                phi: phi,
+                initialClusters: initialClusters,
+                speakerCount: speakerCount,
+                maxIterations: config.vbx.maxIterations,
+                epsilon: config.vbx.convergenceTolerance,
+                Fa: config.clustering.warmStartFa,
+                Fb: config.clustering.warmStartFb,
+                initSmoothing: 7.0
+            )
+            let activeCount = result.activeIndices.count
+            var hardAssignments = [Int](repeating: 0, count: frameCount)
+            if activeCount > 0 {
+                result.gammaFlat.withUnsafeBufferPointer { gammaPtr in
+                    guard let base = gammaPtr.baseAddress else { return }
+                    for t in 0..<frameCount {
+                        let row = base.advanced(by: t * activeCount)
+                        var bestLocal = 0
+                        var bestVal = row[0]
+                        if activeCount > 1 {
+                            for s in 1..<activeCount {
+                                let v = row[s]
+                                if v > bestVal {
+                                    bestVal = v
+                                    bestLocal = s
+                                }
+                            }
+                        }
+                        hardAssignments[t] = result.activeIndices[bestLocal]
+                    }
+                }
+            }
+            let output = VBxCompactOutput(
+                gammaFlat: result.gammaFlat,
+                activeIndices: result.activeIndices,
+                pi: result.pi,
+                hardClusters: hardAssignments,
+                frameCount: frameCount,
+                originalSpeakerCount: speakerCount,
+                elbos: result.elbos
+            )
+            signposter.endInterval("VBx Clustering Algorithm (Compact)", vbxState)
+            return output
+        } catch {
+            logger.error("VBx compact failed to prepare BLAS arguments: \(error.localizedDescription)")
+            let fallbackClusters: [Int]
+            if !initialClusters.isEmpty {
+                fallbackClusters = (0..<frameCount).map { idx in
+                    idx < initialClusters.count ? max(0, min(initialClusters[idx], speakerCount - 1)) : 0
+                }
+            } else {
+                fallbackClusters = [Int](repeating: 0, count: frameCount)
+            }
+            var fallbackGamma = [Double](repeating: 0, count: frameCount * speakerCount)
+            if !initialClusters.isEmpty {
+                for t in 0..<min(frameCount, initialClusters.count) {
+                    let s = max(0, min(initialClusters[t], speakerCount - 1))
+                    fallbackGamma[t * speakerCount + s] = 1.0
+                }
+            } else {
+                let uniform = 1.0 / Double(speakerCount)
+                fallbackGamma = [Double](repeating: uniform, count: frameCount * speakerCount)
+            }
+            signposter.endInterval("VBx Clustering Algorithm (Compact)", vbxState)
+            return VBxCompactOutput(
+                gammaFlat: fallbackGamma,
+                activeIndices: Array(0..<speakerCount),
+                pi: Array(repeating: 1.0 / Double(speakerCount), count: speakerCount),
+                hardClusters: fallbackClusters,
+                frameCount: frameCount,
+                originalSpeakerCount: speakerCount,
+                elbos: []
+            )
+        }
+    }
+
+    static func runVBxCompact(
+        rhoFeatures: [[Double]],
+        frameCount: Int,
+        dimension: Int,
+        phi: [Double],
+        initialClusters: [Int],
+        speakerCount: Int,
+        maxIterations: Int,
+        epsilon: Double,
+        Fa: Double,
+        Fb: Double,
+        initSmoothing: Double,
+        deadClusterPiThreshold: Double = 1e-12
+    ) throws -> (gammaFlat: [Double], activeIndices: [Int], pi: [Double], elbos: [Double]) {
+        let frameCountBlas = try makeBlasIndex(frameCount, label: "VBx frame count")
+        let speakerCountBlas = try makeBlasIndex(speakerCount, label: "VBx speaker count")
+        let dimensionBlas = try makeBlasIndex(dimension, label: "VBx feature dimension")
+
+        let speakerLength = vDSP_Length(speakerCount)
+        let dimensionLength = vDSP_Length(dimension)
+        let onesFrame = [Double](repeating: 1.0, count: frameCount)
+
+        let phiClamped = phi.map { max($0, 1e-12) }
+        let sqrtPhi = phiClamped.map { sqrt($0) }
+
+        // Build `rho` (frameCount × dimension) and `G` (frameCount) directly from `rhoFeatures`
+        // without allocating an intermediate `featureBuffer`.
+        var rho = [Double](repeating: 0, count: frameCount * dimension)
+        var G = [Double](repeating: 0, count: frameCount)
+        let logConstant = Double(dimension) * log(2.0 * Double.pi)
+        rho.withUnsafeMutableBufferPointer { rhoPtr in
+            sqrtPhi.withUnsafeBufferPointer { sqrtPtr in
+                guard let rhoBase = rhoPtr.baseAddress, let sqrtBase = sqrtPtr.baseAddress else { return }
+                for t in 0..<frameCount {
+                    let frame = rhoFeatures[t]
+                    let copyCount = min(frame.count, dimension)
+                    guard copyCount > 0 else {
+                        G[t] = -0.5 * logConstant
+                        continue
+                    }
+                    let copyLen = vDSP_Length(copyCount)
+                    frame.withUnsafeBufferPointer { srcPtr in
+                        guard let srcBase = srcPtr.baseAddress else { return }
+                        var sumSq: Double = 0
+                        vDSP_svesqD(srcBase, 1, &sumSq, copyLen)
+                        G[t] = -0.5 * (sumSq + logConstant)
+                        vDSP_vmulD(srcBase, 1, sqrtBase, 1, rhoBase.advanced(by: t * dimension), 1, copyLen)
+                    }
+                }
+            }
+        }
+
+        var pi = [Double](repeating: 1.0 / Double(speakerCount), count: speakerCount)
+        let ratio = Fa / Fb
+        var invL = [Double](repeating: 0, count: speakerCount * dimension)
+        var alpha = [Double](repeating: 0, count: speakerCount * dimension)
+        var temp = [Double](repeating: 0, count: speakerCount * dimension)
+        var phiTerms = [Double](repeating: 0, count: speakerCount)
+        var gammaSum = [Double](repeating: 0, count: speakerCount)
+        var phiScratch = [Double](repeating: 0, count: dimension)
+        var phiOffset = [Double](repeating: 0, count: speakerCount)
+        var logPi = [Double](repeating: 0, count: speakerCount)
+        var frameLogLikelihoods = [Double](repeating: 0, count: frameCount)
+        var logInv = [Double](repeating: 0, count: speakerCount * dimension)
+        var elbos = [Double](repeating: 0, count: max(maxIterations, 1))
+        var currentSpeakerCount = speakerCount
+        var currentSpeakerCountBlas = speakerCountBlas
+        var currentSpeakerLength = speakerLength
+        var activeToOriginal = Array(0..<speakerCount)
+
+        // Allocated once on demand for iter 0's `rho · alpha^T` (never pre-filled with `initialGamma`).
+        var gamma: [Double] = []
+        var previousElbo = -Double.greatestFiniteMagnitude
+        var iterations = 0
+
+        for iteration in 0..<maxIterations {
+            iterations = iteration + 1
+            let activeSpeakerCount = currentSpeakerCount
+            let activeSpeakerCountBlas = currentSpeakerCountBlas
+            let activeSpeakerLength = currentSpeakerLength
+            let activeAlphaCount = activeSpeakerCount * dimension
+            let activeInvLCount = activeAlphaCount
+
+            if iteration == 0 {
+                // Exact closed-form iter-0 `gammaSum` and `temp = gamma^T · rho` from one-hot
+                // `initialClusters` + softmax(`initSmoothing`), avoiding `initialGamma` and
+                // an O(T × K_0 × D) GEMM.
+                let seededCount = min(frameCount, initialClusters.count)
+                let uniformVal = 1.0 / Double(speakerCount)
+                let hi: Double
+                let lo: Double
+                if !initialClusters.isEmpty && initSmoothing >= 0.0 {
+                    let expNegS = exp(-initSmoothing)
+                    let sumExp = 1.0 + Double(speakerCount - 1) * expNegS
+                    hi = 1.0 / sumExp
+                    lo = expNegS / sumExp
+                } else if !initialClusters.isEmpty {
+                    hi = 1.0
+                    lo = 0.0
+                } else {
+                    hi = uniformVal
+                    lo = uniformVal
+                }
+                let diff = hi - lo
+                let unseededCount = frameCount - seededCount
+
+                var counts = [Int](repeating: 0, count: speakerCount)
+                if seededCount > 0 {
+                    for t in 0..<seededCount {
+                        let s = max(0, min(initialClusters[t], speakerCount - 1))
+                        counts[s] += 1
+                    }
+                }
+                for s in 0..<speakerCount {
+                    gammaSum[s] =
+                        Double(counts[s]) * diff
+                        + Double(seededCount) * lo
+                        + Double(unseededCount) * uniformVal
+                }
+
+                // Compute `temp = gamma^T · rho` in O(T × D):
+                //   temp[s] = diff * sum_{t in s} rho[t] + lo * seededTotal + uniform * unseededTotal
+                var seededRhoTotal = [Double](repeating: 0, count: dimension)
+                var unseededRhoTotal = [Double](repeating: 0, count: dimension)
+                rho.withUnsafeBufferPointer { rhoPtr in
+                    temp.withUnsafeMutableBufferPointer { tempPtr in
+                        seededRhoTotal.withUnsafeMutableBufferPointer { seededPtr in
+                            unseededRhoTotal.withUnsafeMutableBufferPointer { unseededPtr in
+                                guard
+                                    let rhoBase = rhoPtr.baseAddress,
+                                    let tempBase = tempPtr.baseAddress,
+                                    let seededBase = seededPtr.baseAddress,
+                                    let unseededBase = unseededPtr.baseAddress
+                                else { return }
+                                if seededCount > 0 {
+                                    for t in 0..<seededCount {
+                                        let r = rhoBase.advanced(by: t * dimension)
+                                        let s = max(0, min(initialClusters[t], speakerCount - 1))
+                                        let dst = tempBase.advanced(by: s * dimension)
+                                        vDSP_vaddD(dst, 1, r, 1, dst, 1, dimensionLength)
+                                        vDSP_vaddD(seededBase, 1, r, 1, seededBase, 1, dimensionLength)
+                                    }
+                                }
+                                if unseededCount > 0 {
+                                    for t in seededCount..<frameCount {
+                                        let r = rhoBase.advanced(by: t * dimension)
+                                        vDSP_vaddD(unseededBase, 1, r, 1, unseededBase, 1, dimensionLength)
+                                    }
+                                }
+                                // Combine `baseTerm = lo * seededRhoTotal + uniformVal * unseededRhoTotal`.
+                                var baseTerm = [Double](repeating: 0, count: dimension)
+                                baseTerm.withUnsafeMutableBufferPointer { btPtr in
+                                    guard let btBase = btPtr.baseAddress else { return }
+                                    if seededCount > 0 && lo != 0.0 {
+                                        var loScalar = lo
+                                        vDSP_vsmulD(seededBase, 1, &loScalar, btBase, 1, dimensionLength)
+                                    }
+                                    if unseededCount > 0 {
+                                        var uScalar = uniformVal
+                                        vDSP_vsmaD(unseededBase, 1, &uScalar, btBase, 1, btBase, 1, dimensionLength)
+                                    }
+                                    var diffScalar = diff
+                                    for s in 0..<speakerCount {
+                                        let dst = tempBase.advanced(by: s * dimension)
+                                        vDSP_vsmaD(dst, 1, &diffScalar, btBase, 1, dst, 1, dimensionLength)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for s in 0..<activeSpeakerCount {
+                let weight = ratio * gammaSum[s]
+                for d in 0..<dimension {
+                    let idx = s * dimension + d
+                    let denom = 1.0 + weight * phiClamped[d]
+                    invL[idx] = 1.0 / max(denom, 1e-12)
+                }
+            }
+
+            if iteration > 0 {
+                gamma.withUnsafeBufferPointer { gammaPtr in
+                    rho.withUnsafeBufferPointer { rhoPtr in
+                        temp.withUnsafeMutableBufferPointer { tempPtr in
+                            guard
+                                let gammaBase = gammaPtr.baseAddress,
+                                let rhoBase = rhoPtr.baseAddress,
+                                let tempBase = tempPtr.baseAddress
+                            else { return }
+                            cblas_dgemm(
+                                CblasRowMajor,
+                                CblasTrans,
+                                CblasNoTrans,
+                                activeSpeakerCountBlas,
+                                dimensionBlas,
+                                frameCountBlas,
+                                1.0,
+                                gammaBase,
+                                activeSpeakerCountBlas,
+                                rhoBase,
+                                dimensionBlas,
+                                0.0,
+                                tempBase,
+                                dimensionBlas
+                            )
+                        }
+                    }
+                }
+            }
+
+            alpha.withUnsafeMutableBufferPointer { alphaPtr in
+                invL.withUnsafeBufferPointer { invPtr in
+                    temp.withUnsafeBufferPointer { tempPtr in
+                        guard
+                            let alphaBase = alphaPtr.baseAddress,
+                            let invBase = invPtr.baseAddress,
+                            let tempBase = tempPtr.baseAddress
+                        else { return }
+                        vDSP_vmulD(
+                            tempBase, 1, invBase, 1, alphaBase, 1, vDSP_Length(activeAlphaCount)
+                        )
+                        var ratioScalar = ratio
+                        vDSP_vsmulD(
+                            alphaBase, 1, &ratioScalar, alphaBase, 1, vDSP_Length(activeAlphaCount)
+                        )
+                    }
+                }
+            }
+
+            alpha.withUnsafeBufferPointer { alphaPtr in
+                invL.withUnsafeBufferPointer { invPtr in
+                    phiClamped.withUnsafeBufferPointer { phiPtr in
+                        phiScratch.withUnsafeMutableBufferPointer { scratchPtr in
+                            guard
+                                let alphaBase = alphaPtr.baseAddress,
+                                let invBase = invPtr.baseAddress,
+                                let phiBase = phiPtr.baseAddress,
+                                let scratchBase = scratchPtr.baseAddress
+                            else { return }
+                            for s in 0..<activeSpeakerCount {
+                                let offset = s * dimension
+                                vDSP_vsqD(alphaBase.advanced(by: offset), 1, scratchBase, 1, dimensionLength)
+                                vDSP_vaddD(scratchBase, 1, invBase.advanced(by: offset), 1, scratchBase, 1, dimensionLength)
+                                vDSP_vmulD(scratchBase, 1, phiBase, 1, scratchBase, 1, dimensionLength)
+                                var sum: Double = 0
+                                vDSP_sveD(scratchBase, 1, &sum, dimensionLength)
+                                phiTerms[s] = sum
+                            }
+                        }
+                    }
+                }
+            }
+
+            if gamma.isEmpty {
+                gamma = [Double](repeating: 0, count: frameCount * activeSpeakerCount)
+            }
+
+            rho.withUnsafeBufferPointer { rhoPtr in
+                alpha.withUnsafeBufferPointer { alphaPtr in
+                    gamma.withUnsafeMutableBufferPointer { gammaPtr in
+                        guard
+                            let rhoBase = rhoPtr.baseAddress,
+                            let alphaBase = alphaPtr.baseAddress,
+                            let gammaBase = gammaPtr.baseAddress
+                        else { return }
+                        cblas_dgemm(
+                            CblasRowMajor,
+                            CblasNoTrans,
+                            CblasTrans,
+                            frameCountBlas,
+                            activeSpeakerCountBlas,
+                            dimensionBlas,
+                            1.0,
+                            rhoBase,
+                            dimensionBlas,
+                            alphaBase,
+                            dimensionBlas,
+                            0.0,
+                            gammaBase,
+                            activeSpeakerCountBlas
+                        )
+                    }
+                }
+            }
+
+            phiTerms.withUnsafeBufferPointer { phiPtr in
+                phiOffset.withUnsafeMutableBufferPointer { offsetPtr in
+                    guard let phiBase = phiPtr.baseAddress, let offsetBase = offsetPtr.baseAddress else { return }
+                    var negativeHalf: Double = -0.5
+                    vDSP_vsmulD(phiBase, 1, &negativeHalf, offsetBase, 1, activeSpeakerLength)
+                }
+            }
+
+            pi.withUnsafeBufferPointer { piPtr in
+                logPi.withUnsafeMutableBufferPointer { logPtr in
+                    guard let piBase = piPtr.baseAddress, let logBase = logPtr.baseAddress else { return }
+                    var threshold = 1e-8
+                    vDSP_vthrD(piBase, 1, &threshold, logBase, 1, activeSpeakerLength)
+                    var count = Int32(activeSpeakerCount)
+                    vvlog(logBase, logBase, &count)
+                }
+            }
+
+            gamma.withUnsafeMutableBufferPointer { gammaPtr in
+                phiOffset.withUnsafeBufferPointer { offsetPtr in
+                    G.withUnsafeBufferPointer { gPtr in
+                        logPi.withUnsafeBufferPointer { logPiPtr in
+                            frameLogLikelihoods.withUnsafeMutableBufferPointer { llPtr in
+                                guard
+                                    let gammaBase = gammaPtr.baseAddress,
+                                    let offsetBase = offsetPtr.baseAddress,
+                                    let gBase = gPtr.baseAddress,
+                                    let logPiBase = logPiPtr.baseAddress,
+                                    let llBase = llPtr.baseAddress
+                                else { return }
+
+                                let buffers = VBxRowUpdateBuffers(
+                                    gammaBase: gammaBase,
+                                    offsetBase: offsetBase,
+                                    gBase: gBase,
+                                    logPiBase: logPiBase,
+                                    llBase: llBase
+                                )
+
+                                if frameCount * activeSpeakerCount >= 16_384 && frameCount >= 64 {
+                                    let workerCount = max(
+                                        1,
+                                        min(ProcessInfo.processInfo.activeProcessorCount, frameCount / 16)
+                                    )
+                                    let rowsPerBlock = (frameCount + workerCount - 1) / workerCount
+                                    let blockCount = (frameCount + rowsPerBlock - 1) / rowsPerBlock
+                                    DispatchQueue.concurrentPerform(iterations: blockCount) { blockIndex in
+                                        let startFrame = blockIndex * rowsPerBlock
+                                        let endFrame = min(startFrame + rowsPerBlock, frameCount)
+                                        guard startFrame < endFrame else { return }
+                                        Self.processRowRange(
+                                            startFrame: startFrame,
+                                            endFrame: endFrame,
+                                            buffers: buffers,
+                                            speakerCount: activeSpeakerCount,
+                                            speakerLength: activeSpeakerLength,
+                                            fa: Fa
+                                        )
+                                    }
+                                } else {
+                                    Self.processRowRange(
+                                        startFrame: 0,
+                                        endFrame: frameCount,
+                                        buffers: buffers,
+                                        speakerCount: activeSpeakerCount,
+                                        speakerLength: activeSpeakerLength,
+                                        fa: Fa
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            var logLikelihood = 0.0
+            for t in 0..<frameCount {
+                logLikelihood += frameLogLikelihoods[t]
+            }
+
+            gamma.withUnsafeBufferPointer { gammaPtr in
+                onesFrame.withUnsafeBufferPointer { onesPtr in
+                    gammaSum.withUnsafeMutableBufferPointer { sumPtr in
+                        guard
+                            let gammaBase = gammaPtr.baseAddress,
+                            let onesBase = onesPtr.baseAddress,
+                            let sumBase = sumPtr.baseAddress
+                        else { return }
+                        cblas_dgemv(
+                            CblasRowMajor,
+                            CblasTrans,
+                            frameCountBlas,
+                            activeSpeakerCountBlas,
+                            1.0,
+                            gammaBase,
+                            activeSpeakerCountBlas,
+                            onesBase,
+                            1,
+                            0.0,
+                            sumBase,
+                            1
+                        )
+                    }
+                }
+            }
+
+            gammaSum.withUnsafeBufferPointer { sumPtr in
+                pi.withUnsafeMutableBufferPointer { piPtr in
+                    guard let sumBase = sumPtr.baseAddress, let piBase = piPtr.baseAddress else { return }
+                    piBase.update(from: sumBase, count: activeSpeakerCount)
+                }
+            }
+
+            var piSum = 0.0
+            pi.withUnsafeBufferPointer { piPtr in
+                guard let piBase = piPtr.baseAddress else { return }
+                vDSP_sveD(piBase, 1, &piSum, activeSpeakerLength)
+            }
+            if piSum > 0.0 && piSum.isFinite {
+                var inv = 1.0 / piSum
+                pi.withUnsafeMutableBufferPointer { piPtr in
+                    guard let piBase = piPtr.baseAddress else { return }
+                    vDSP_vsmulD(piBase, 1, &inv, piBase, 1, activeSpeakerLength)
+                }
+            } else {
+                var uniform = 1.0 / Double(activeSpeakerCount)
+                pi.withUnsafeMutableBufferPointer { piPtr in
+                    guard let piBase = piPtr.baseAddress else { return }
+                    vDSP_vfillD(&uniform, piBase, 1, activeSpeakerLength)
+                }
+            }
+
+            var sumLogInv = 0.0
+            var sumInv = 0.0
+            var sumAlphaSq = 0.0
+
+            invL.withUnsafeBufferPointer { invPtr in
+                logInv.withUnsafeMutableBufferPointer { logPtr in
+                    guard let invBase = invPtr.baseAddress, let logBase = logPtr.baseAddress else { return }
+                    logBase.update(from: invBase, count: activeInvLCount)
+                    var count = Int32(activeInvLCount)
+                    vvlog(logBase, logBase, &count)
+                    vDSP_sveD(logBase, 1, &sumLogInv, vDSP_Length(activeInvLCount))
+                    vDSP_sveD(invBase, 1, &sumInv, vDSP_Length(activeInvLCount))
+                }
+            }
+
+            alpha.withUnsafeBufferPointer { alphaPtr in
+                guard let alphaBase = alphaPtr.baseAddress else { return }
+                vDSP_svesqD(alphaBase, 1, &sumAlphaSq, vDSP_Length(activeAlphaCount))
+            }
+
+            var elbo = logLikelihood
+            elbo += Fb * 0.5 * (sumLogInv - sumInv - sumAlphaSq + Double(activeInvLCount))
+
+            if iteration < elbos.count {
+                elbos[iteration] = elbo
+            }
+
+            if iteration > 0 {
+                let improvement = elbo - previousElbo
+                if abs(improvement) < epsilon {
+                    previousElbo = elbo
+                    break
+                }
+            }
+            previousElbo = elbo
+
+            if iteration >= 2, iteration + 1 < maxIterations {
+                var hasDeadCluster = false
+                for s in 0..<currentSpeakerCount where pi[s] < deadClusterPiThreshold {
+                    hasDeadCluster = true
+                    break
+                }
+                if hasDeadCluster {
+                    var activeIndices: [Int] = []
+                    activeIndices.reserveCapacity(currentSpeakerCount)
+                    for s in 0..<currentSpeakerCount where pi[s] >= deadClusterPiThreshold {
+                        activeIndices.append(s)
+                    }
+                    if !activeIndices.isEmpty && activeIndices.count < currentSpeakerCount {
+                        let newSpeakerCount = activeIndices.count
+                        let oldSpeakerCount = currentSpeakerCount
+                        gamma.withUnsafeMutableBufferPointer { gammaPtr in
+                            guard let base = gammaPtr.baseAddress else { return }
+                            for t in 0..<frameCount {
+                                let srcRow = base.advanced(by: t * oldSpeakerCount)
+                                let dstRow = base.advanced(by: t * newSpeakerCount)
+                                for newIdx in 0..<newSpeakerCount {
+                                    dstRow[newIdx] = srcRow[activeIndices[newIdx]]
+                                }
+                            }
+                        }
+                        for newIdx in 0..<newSpeakerCount {
+                            let oldIdx = activeIndices[newIdx]
+                            pi[newIdx] = pi[oldIdx]
+                            logPi[newIdx] = logPi[oldIdx]
+                            gammaSum[newIdx] = gammaSum[oldIdx]
+                            activeToOriginal[newIdx] = activeToOriginal[oldIdx]
+                        }
+                        currentSpeakerCount = newSpeakerCount
+                        currentSpeakerCountBlas = try makeBlasIndex(
+                            newSpeakerCount,
+                            label: "VBx active speaker count"
+                        )
+                        currentSpeakerLength = vDSP_Length(newSpeakerCount)
+                    }
+                }
+            }
+        }
+
+        let compactCount = frameCount * currentSpeakerCount
+        let compactGamma =
+            gamma.count == compactCount ? gamma : Array(gamma.prefix(compactCount))
+        return (
+            gammaFlat: compactGamma,
+            activeIndices: Array(activeToOriginal.prefix(currentSpeakerCount)),
+            pi: Array(pi.prefix(currentSpeakerCount)),
+            elbos: Array(elbos.prefix(iterations))
+        )
+    }
+
     static func runVBx(
         features: [Double],
         frameCount: Int,
