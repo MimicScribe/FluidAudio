@@ -41,6 +41,10 @@ public struct AHCClustering {
         let count = embeddingFeatures.count
         guard count > 0 else { return [] }
         guard let dimension = embeddingFeatures.first?.count, dimension > 0 else {
+            if embeddingFeatures.contains(where: { !$0.isEmpty }) {
+                logger.error("AHC feature vectors have mismatched dimensions (expected 0)")
+                return Array(0..<count)
+            }
             return Array(repeating: 0, count: count)
         }
         if count == 1 {
@@ -62,14 +66,98 @@ public struct AHCClustering {
             return Array(repeating: 0, count: count)
         }
 
-        let normalized = normalizeFeatures(
-            groups.pointRows.map { embeddingFeatures[$0] }, dimension: dimension)
-        let dendrogramLength = (pointCount - 1) * 4
+        guard
+            let normalized = normalizeFeatures(
+                groups.pointRows.map { embeddingFeatures[$0] }, dimension: dimension)
+        else {
+            logger.error("AHC feature vectors have mismatched dimensions (expected \(dimension))")
+            return Array(0..<count)
+        }
+        return runCentroidClustering(
+            normalized: normalized,
+            pointCount: pointCount,
+            dimension: dimension,
+            weights: groups.weights,
+            rowToPoint: groups.rowToPoint,
+            rowCount: count,
+            threshold: threshold
+        )
+    }
+
+    /// Centroid-linkage AHC directly over `[Float]` embeddings without materializing
+    /// an intermediate `[[Double]]` matrix. Deduplicates bit-identical `Float` rows
+    /// via widened `Double` bit patterns and widens/normalizes only the unique points
+    /// into a single flat buffer (`vDSP_vspdp`). Output is identical to
+    /// `cluster(embeddingFeatures: rows.map { $0.map(Double.init) }, ...)`.
+    public func cluster(
+        floatEmbeddings: [[Float]],
+        threshold: Double,
+        collapseExactDuplicates: Bool = true
+    ) -> [Int] {
+        let count = floatEmbeddings.count
+        guard count > 0 else { return [] }
+        guard let dimension = floatEmbeddings.first?.count, dimension > 0 else {
+            if floatEmbeddings.contains(where: { !$0.isEmpty }) {
+                logger.error("AHC float feature vectors have mismatched dimensions (expected 0)")
+                return Array(0..<count)
+            }
+            return Array(repeating: 0, count: count)
+        }
+        if count == 1 {
+            return [0]
+        }
+
+        let ahcState = signposter.beginInterval("Agglomerative Hierarchical Clustering")
+        defer { signposter.endInterval("Agglomerative Hierarchical Clustering", ahcState) }
+
+        let groups =
+            collapseExactDuplicates
+            ? Self.exactDuplicateFloatGroups(floatEmbeddings)
+            : DuplicateGroups(
+                rowToPoint: Array(0..<count), pointRows: Array(0..<count),
+                weights: [Int32](repeating: 1, count: count))
+        let pointCount = groups.pointRows.count
+        if pointCount == 1 {
+            return Array(repeating: 0, count: count)
+        }
+
+        guard
+            let normalized = normalizeFloatFeatures(
+                groups.pointRows.map { floatEmbeddings[$0] }, dimension: dimension)
+        else {
+            logger.error("AHC float feature vectors have mismatched dimensions (expected \(dimension))")
+            return Array(0..<count)
+        }
+        return runCentroidClustering(
+            normalized: normalized,
+            pointCount: pointCount,
+            dimension: dimension,
+            weights: groups.weights,
+            rowToPoint: groups.rowToPoint,
+            rowCount: count,
+            threshold: threshold
+        )
+    }
+
+    private func runCentroidClustering(
+        normalized: [Double],
+        pointCount: Int,
+        dimension: Int,
+        weights: [Int32],
+        rowToPoint: [Int],
+        rowCount: Int,
+        threshold: Double
+    ) -> [Int] {
+        let (dendrogramLength, dendroOverflow) = (pointCount - 1).multipliedReportingOverflow(by: 4)
+        guard !dendroOverflow else {
+            logger.error("dendrogram length overflow for pointCount=\(pointCount)")
+            return Array(0..<rowCount)
+        }
         var dendrogram = [Double](repeating: 0, count: dendrogramLength)
 
         // MARK: - Fastcluster FFI Boundary
         let status = normalized.withUnsafeBufferPointer { normalizedPointer in
-            groups.weights.withUnsafeBufferPointer { weightsPointer in
+            weights.withUnsafeBufferPointer { weightsPointer in
                 dendrogram.withUnsafeMutableBufferPointer { dendrogramPointer in
                     fastcluster_compute_centroid_linkage_weighted(
                         normalizedPointer.baseAddress,
@@ -85,7 +173,7 @@ public struct AHCClustering {
 
         guard status == FASTCLUSTER_WRAPPER_SUCCESS else {
             logger.error("fastcluster failed with status \(status.rawValue)")
-            return Array(0..<count)
+            return Array(0..<rowCount)
         }
 
         let distanceThreshold = clampDistanceThreshold(threshold)
@@ -97,7 +185,7 @@ public struct AHCClustering {
 
         // Labels are renumbered by first appearance in ROW order, so they
         // depend only on the partition, not on how points were indexed.
-        return remapClusterIds(groups.rowToPoint.map { pointAssignments[$0] })
+        return remapClusterIds(rowToPoint.map { pointAssignments[$0] })
     }
 
     // MARK: - Incremental (savepoint) clustering
@@ -123,16 +211,37 @@ public struct AHCClustering {
     ) -> (labels: [Int], savepointLabels: [Int]) {
         let count = points.count
         guard count > 0, weights.count == count else { return ([], []) }
-        guard let dimension = points.first?.count, dimension > 0, count > 1 else {
+        guard let dimension = points.first?.count, dimension > 0 else {
+            if points.contains(where: { !$0.isEmpty }) {
+                logger.error("clusterWeightedPoints received mismatched vector dimension (expected 0)")
+                return (Array(0..<count), Array(0..<count))
+            }
             return (Array(repeating: 0, count: count), Array(repeating: 0, count: count))
         }
+        guard count > 1 else {
+            return ([0], [0])
+        }
+        let (elementCount, overflow) = count.multipliedReportingOverflow(by: dimension)
+        guard !overflow else {
+            logger.error("clusterWeightedPoints element count overflow (\(count) x \(dimension))")
+            return (Array(0..<count), Array(0..<count))
+        }
+        let (dendrogramLength, dendroOverflow) = (count - 1).multipliedReportingOverflow(by: 4)
+        guard !dendroOverflow else {
+            logger.error("clusterWeightedPoints dendrogram length overflow for count=\(count)")
+            return (Array(0..<count), Array(0..<count))
+        }
+        if let badRow = points.first(where: { $0.count != dimension }) {
+            logger.error(
+                "clusterWeightedPoints received mismatched vector dimension (expected \(dimension), got \(badRow.count))"
+            )
+            return (Array(0..<count), Array(0..<count))
+        }
         var flat = [Double]()
-        flat.reserveCapacity(count * dimension)
+        flat.reserveCapacity(elementCount)
         for point in points {
-            precondition(point.count == dimension, "All points must share the same dimension")
             flat.append(contentsOf: point)
         }
-        let dendrogramLength = (count - 1) * 4
         var dendrogram = [Double](repeating: 0, count: dendrogramLength)
         let status = flat.withUnsafeBufferPointer { flatPointer in
             weights.withUnsafeBufferPointer { weightsPointer in
@@ -184,7 +293,36 @@ public struct AHCClustering {
             hasher.combine(values.count)
             for value in values { hasher.combine(value.bitPattern) }
             let key = hasher.finalize()
-            if let match = buckets[key]?.first(where: { bitIdentical(rows[pointRows[$0]], values) }) {
+            if let match = buckets[key]?.first(where: {
+                weights[$0] < Int32.max && bitIdentical(rows[pointRows[$0]], values)
+            }) {
+                rowToPoint[row] = match
+                weights[match] += 1
+            } else {
+                let point = pointRows.count
+                pointRows.append(row)
+                weights.append(1)
+                buckets[key, default: []].append(point)
+                rowToPoint[row] = point
+            }
+        }
+        return DuplicateGroups(rowToPoint: rowToPoint, pointRows: pointRows, weights: weights)
+    }
+
+    static func exactDuplicateFloatGroups(_ rows: [[Float]]) -> DuplicateGroups {
+        var rowToPoint = [Int](repeating: 0, count: rows.count)
+        var pointRows: [Int] = []
+        var weights: [Int32] = []
+        var buckets: [Int: [Int]] = [:]
+        buckets.reserveCapacity(rows.count)
+        for (row, values) in rows.enumerated() {
+            var hasher = Hasher()
+            hasher.combine(values.count)
+            for value in values { hasher.combine(Double(value).bitPattern) }
+            let key = hasher.finalize()
+            if let match = buckets[key]?.first(where: {
+                weights[$0] < Int32.max && bitIdenticalWidened(rows[pointRows[$0]], values)
+            }) {
                 rowToPoint[row] = match
                 weights[match] += 1
             } else {
@@ -206,42 +344,122 @@ public struct AHCClustering {
         return true
     }
 
+    private static func bitIdenticalWidened(_ a: [Float], _ b: [Float]) -> Bool {
+        guard a.count == b.count else { return false }
+        for i in 0..<a.count where Double(a[i]).bitPattern != Double(b[i]).bitPattern {
+            return false
+        }
+        return true
+    }
+
     // MARK: - L2 Feature Normalization
-    private func normalizeFeatures(_ features: [[Double]], dimension: Int) -> [Double] {
-        var normalized = [Double](repeating: 0, count: features.count * dimension)
+    private func normalizeFeatures(_ features: [[Double]], dimension: Int) -> [Double]? {
+        guard features.allSatisfy({ $0.count == dimension }) else { return nil }
+        let (totalElements, overflow) = features.count.multipliedReportingOverflow(by: dimension)
+        guard !overflow else {
+            logger.error("normalizeFeatures element count overflow (\(features.count) x \(dimension))")
+            return nil
+        }
+        var normalized = [Double](repeating: 0, count: totalElements)
+        var rescaled = [Double]()
 
         for (rowIndex, vector) in features.enumerated() {
-            precondition(vector.count == dimension, "All feature vectors must share the same dimension")
-
-            var norm: Double = 0
-            vector.withUnsafeBufferPointer { pointer in
-                vDSP_dotprD(
-                    pointer.baseAddress!,
-                    1,
-                    pointer.baseAddress!,
-                    1,
-                    &norm,
-                    vDSP_Length(dimension)
-                )
-            }
-
-            let scale = norm > 0 ? 1.0 / sqrt(norm) : 0
-            var mutableScale = scale
             vector.withUnsafeBufferPointer { source in
                 normalized.withUnsafeMutableBufferPointer { destination in
-                    vDSP_vsmulD(
-                        source.baseAddress!,
-                        1,
-                        &mutableScale,
-                        destination.baseAddress!.advanced(by: rowIndex * dimension),
-                        1,
-                        vDSP_Length(dimension)
+                    guard let srcBase = source.baseAddress, let dstBase = destination.baseAddress else { return }
+                    normalizeRow(
+                        srcBase,
+                        dimension: dimension,
+                        destination: dstBase.advanced(by: rowIndex * dimension),
+                        rescaled: &rescaled
                     )
                 }
             }
         }
 
         return normalized
+    }
+
+    private func normalizeFloatFeatures(_ features: [[Float]], dimension: Int) -> [Double]? {
+        guard features.allSatisfy({ $0.count == dimension }) else { return nil }
+        let (totalElements, overflow) = features.count.multipliedReportingOverflow(by: dimension)
+        guard !overflow else {
+            logger.error("normalizeFloatFeatures element count overflow (\(features.count) x \(dimension))")
+            return nil
+        }
+        var normalized = [Double](repeating: 0, count: totalElements)
+        var scratch = [Double](repeating: 0, count: dimension)
+        var rescaled = [Double]()
+
+        for (rowIndex, vector) in features.enumerated() {
+            vector.withUnsafeBufferPointer { srcPtr in
+                scratch.withUnsafeMutableBufferPointer { dstPtr in
+                    guard let src = srcPtr.baseAddress, let dst = dstPtr.baseAddress else { return }
+                    vDSP_vspdp(src, 1, dst, 1, vDSP_Length(dimension))
+                }
+            }
+
+            scratch.withUnsafeBufferPointer { source in
+                normalized.withUnsafeMutableBufferPointer { destination in
+                    guard let srcBase = source.baseAddress, let dstBase = destination.baseAddress else { return }
+                    normalizeRow(
+                        srcBase,
+                        dimension: dimension,
+                        destination: dstBase.advanced(by: rowIndex * dimension),
+                        rescaled: &rescaled
+                    )
+                }
+            }
+        }
+
+        return normalized
+    }
+
+    private func normalizeRow(
+        _ source: UnsafePointer<Double>,
+        dimension: Int,
+        destination: UnsafeMutablePointer<Double>,
+        rescaled: inout [Double]
+    ) {
+        var norm: Double = 0
+        vDSP_dotprD(source, 1, source, 1, &norm, vDSP_Length(dimension))
+
+        if norm.isFinite {
+            var mutableScale = norm > 0 ? 1.0 / sqrt(norm) : 0
+            vDSP_vsmulD(source, 1, &mutableScale, destination, 1, vDSP_Length(dimension))
+            return
+        }
+
+        // Non-finite rows (NaN / ±inf) propagate `.nan` into the wrapper so `±inf` does not
+        // cluster silently (matching base `inf * 0 = NaN` behavior deterministically); finite
+        // vectors whose squared L2 norm overflowed Double rescale by `maxAbs` before normalizing.
+        var maxAbs = 0.0
+        for k in 0..<dimension {
+            let value = source[k]
+            guard value.isFinite else {
+                for idx in 0..<dimension {
+                    let v = source[idx]
+                    destination[idx] = v.isFinite ? v : .nan
+                }
+                return
+            }
+            let mag = abs(value)
+            if mag > maxAbs { maxAbs = mag }
+        }
+        guard maxAbs > 0 else {
+            destination.update(from: source, count: dimension)
+            return
+        }
+        if rescaled.count != dimension { rescaled = [Double](repeating: 0, count: dimension) }
+        var invMax = 1.0 / maxAbs
+        rescaled.withUnsafeMutableBufferPointer { scratchPtr in
+            guard let scratchBase = scratchPtr.baseAddress else { return }
+            vDSP_vsmulD(source, 1, &invMax, scratchBase, 1, vDSP_Length(dimension))
+            var rescaledNorm: Double = 0
+            vDSP_dotprD(scratchBase, 1, scratchBase, 1, &rescaledNorm, vDSP_Length(dimension))
+            var scale = rescaledNorm.isFinite && rescaledNorm > 0 ? 1.0 / sqrt(rescaledNorm) : 0
+            vDSP_vsmulD(scratchBase, 1, &scale, destination, 1, vDSP_Length(dimension))
+        }
     }
 
     // MARK: - Distance Threshold Validation
@@ -272,9 +490,11 @@ public struct AHCClustering {
     ///     distances, row-major. Length must be `n * (n-1) / 2`
     ///     where `n` is the number of points. The buffer IS MUTATED
     ///     by NN-chain — callers should treat it as consumed.
-    ///   - pointCount: Number of original points.
+    ///   - pointCount: Number of original points (`<= Int32.max / 4`).
     ///   - distanceThreshold: Merge node iff its merge distance is
     ///     ≤ this threshold.
+    /// - Returns: Cluster IDs, or `[]` when `pointCount` exceeds `Int32.max / 4`, overflows
+    ///   index arithmetic, or hugely mismatches `condensedDistances.count`.
     public func clusterFromCondensedDistances(
         condensedDistances: inout [Double],
         pointCount: Int,
@@ -284,15 +504,32 @@ public struct AHCClustering {
         if pointCount == 1 { return [0] }
 
         let ahcState = signposter.beginInterval("AHC from precomputed distances")
-        let expectedLength = pointCount * (pointCount - 1) / 2
+        defer { signposter.endInterval("AHC from precomputed distances", ahcState) }
+
+        guard pointCount <= Int(Int32.max / 4) else {
+            logger.error("pointCount \(pointCount) exceeds maximum supported index cap")
+            return []
+        }
+
+        let halfEven = (pointCount & 1 == 0) ? (pointCount / 2) : ((pointCount - 1) / 2)
+        let otherFactor = (pointCount & 1 == 0) ? (pointCount - 1) : pointCount
+        let (expectedLength, lengthOverflow) = halfEven.multipliedReportingOverflow(by: otherFactor)
+        guard !lengthOverflow else {
+            logger.error("condensedDistances length overflow for pointCount=\(pointCount)")
+            return []
+        }
+        let (dendrogramLength, dendroOverflow) = (pointCount - 1).multipliedReportingOverflow(by: 4)
+        guard !dendroOverflow else {
+            logger.error("dendrogram length overflow for pointCount=\(pointCount)")
+            return []
+        }
         guard condensedDistances.count == expectedLength else {
             logger.error(
                 "condensedDistances has \(condensedDistances.count) entries; expected \(expectedLength)"
             )
-            return Array(0..<pointCount)
+            return pointCount <= max(4, condensedDistances.count * 2) ? Array(0..<pointCount) : []
         }
 
-        let dendrogramLength = (pointCount - 1) * 4
         var dendrogram = [Double](repeating: 0, count: dendrogramLength)
 
         let status = condensedDistances.withUnsafeMutableBufferPointer { distPtr in
@@ -316,9 +553,7 @@ public struct AHCClustering {
             count: pointCount,
             distanceThreshold: distanceThreshold
         )
-        let result = remapClusterIds(assignments)
-        signposter.endInterval("AHC from precomputed distances", ahcState)
-        return result
+        return remapClusterIds(assignments)
     }
 
     // MARK: - Dendrogram Parsing & Threshold-Based Cluster Assignment
@@ -332,17 +567,39 @@ public struct AHCClustering {
             return [0]
         }
 
-        let totalNodes = count * 2 - 1
+        let (doubledCount, countOverflow) = count.multipliedReportingOverflow(by: 2)
+        guard !countOverflow, doubledCount > 0 else {
+            logger.error("Dendrogram node count overflow for count=\(count)")
+            return []
+        }
+        let totalNodes = doubledCount - 1
+        let (requiredDendrogramLength, dendroOverflow) = (count - 1).multipliedReportingOverflow(by: 4)
+        guard !dendroOverflow else {
+            logger.error("Dendrogram required length overflow for count=\(count)")
+            return []
+        }
+        guard dendrogram.count >= requiredDendrogramLength else {
+            logger.error("Dendrogram shorter than expected (\(dendrogram.count) < \(requiredDendrogramLength))")
+            return Array(0..<count)
+        }
         var leftChild = [Int](repeating: -1, count: totalNodes)
         var rightChild = [Int](repeating: -1, count: totalNodes)
         var nodeDistance = [Double](repeating: 0, count: totalNodes)
 
         for mergeIndex in 0..<(count - 1) {
             let base = mergeIndex * 4
-            let left = Int(dendrogram[base])
-            let right = Int(dendrogram[base + 1])
+            let rawLeft = dendrogram[base]
+            let rawRight = dendrogram[base + 1]
             let dist = dendrogram[base + 2]
+            guard let left = Int(exactly: rawLeft), let right = Int(exactly: rawRight) else {
+                logger.error("Invalid merge node (\(rawLeft), \(rawRight)) in dendrogram at row \(mergeIndex)")
+                continue
+            }
             let newNode = count + mergeIndex
+            guard left >= 0, left < newNode, right >= 0, right < newNode, newNode < totalNodes else {
+                logger.error("Out-of-range merge node (\(left), \(right)) at row \(mergeIndex)")
+                continue
+            }
             leftChild[newNode] = left
             rightChild[newNode] = right
             nodeDistance[newNode] = dist
@@ -402,11 +659,13 @@ public struct AHCClustering {
         var mapping: [Int: Int] = [:]
         var nextId = 0
         return assignments.map { original in
-            if mapping[original] == nil {
-                mapping[original] = nextId
-                nextId += 1
+            if let existing = mapping[original] {
+                return existing
             }
-            return mapping[original]!
+            let assigned = nextId
+            mapping[original] = assigned
+            nextId += 1
+            return assigned
         }
     }
 }

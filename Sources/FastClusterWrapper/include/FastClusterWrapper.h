@@ -57,6 +57,18 @@ fastcluster_wrapper_status fastcluster_compute_centroid_linkage_weighted(
     size_t dendrogramLength
 );
 
+/// Slow single-threaded centroid-linkage reference entry point for tests and
+/// equivalence gates. Uses upstream `generic_linkage_vector_alternative` with
+/// the 8-lane scalar distance loop and identical argument/weight validation.
+fastcluster_wrapper_status fastcluster_compute_centroid_linkage_reference(
+    const double *data,
+    size_t pointCount,
+    size_t dimension,
+    const int32_t *weights,
+    double *dendrogramOut,
+    size_t dendrogramLength
+);
+
 /// Compute average-linkage dendrogram from a precomputed condensed
 /// distance matrix. Suitable for custom metrics (e.g., PLDA-LLR
 /// distance) where the data is not in a Euclidean vector space.
